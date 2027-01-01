@@ -1,8 +1,8 @@
 import React from "react";
-import { AbsoluteFill, Easing, Img, interpolate, random, useCurrentFrame } from "remotion";
+import { AbsoluteFill, Easing, interpolate, random, useCurrentFrame } from "remotion";
 import { loadFont as loadBebas } from "@remotion/google-fonts/BebasNeue";
 import { CLAMP, ProgressBar, SAFE } from "../shared";
-import { EditProps, EditSceneProps, EditVideo, beatPulseAt } from "../editShared";
+import { EditProps, EditSceneProps, EditVideo, MediaLayer, beatPulseAt } from "../editShared";
 
 const { fontFamily: bebas } = loadBebas("normal", { weights: ["400"], subsets: ["latin"] });
 const BRAND_FONT = `${bebas}, Impact, 'Arial Black', sans-serif`;
@@ -10,7 +10,7 @@ const BRAND_FONT = `${bebas}, Impact, 'Arial Black', sans-serif`;
 const W = 1080;
 export const WHIP_FRAMES = 6; // whip transition kitne frames ka hai (overlap bhi yahi)
 
-const Scene: React.FC<EditSceneProps> = ({ src, seg, index, total, totalFrames, beatFrames, brand }) => {
+const Scene: React.FC<EditSceneProps> = ({ src, media, seg, index, total, totalFrames, beatFrames, brand }) => {
   const frame = useCurrentFrame();
   const g = seg.start + frame;
   const color = brand.color;
@@ -43,19 +43,19 @@ const Scene: React.FC<EditSceneProps> = ({ src, seg, index, total, totalFrames, 
   return (
     <AbsoluteFill style={{ overflow: "hidden" }}>
       <AbsoluteFill style={{ transform: `translateX(${x}px)` }}>
-        {/* motion trail: 2 halki copies peeche, sirf tez motion me */}
+        {/* motion trail: 2 halki copies peeche, sirf tez motion me (still=true taaki 1 hi video decoder chale) */}
         {speed > 0.12 && (
           <>
             <AbsoluteFill style={{ transform: `translateX(${-v * 1.6}px)`, opacity: 0.32 * speed }}>
-              <Img src={src} style={imgStyle} />
+              <MediaLayer src={src} media={media} seg={seg} still style={imgStyle} />
             </AbsoluteFill>
             <AbsoluteFill style={{ transform: `translateX(${-v * 3.2}px)`, opacity: 0.2 * speed }}>
-              <Img src={src} style={imgStyle} />
+              <MediaLayer src={src} media={media} seg={seg} still style={imgStyle} />
             </AbsoluteFill>
           </>
         )}
         <AbsoluteFill>
-          <Img src={src} style={imgStyle} />
+          <MediaLayer src={src} media={media} seg={seg} style={imgStyle} />
         </AbsoluteFill>
 
         <AbsoluteFill

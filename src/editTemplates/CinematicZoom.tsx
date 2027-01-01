@@ -1,15 +1,15 @@
 import React from "react";
-import { AbsoluteFill, Img, interpolate, random, useCurrentFrame } from "remotion";
+import { AbsoluteFill, interpolate, random, useCurrentFrame } from "remotion";
 import { loadFont as loadPlayfair } from "@remotion/google-fonts/PlayfairDisplay";
 import { CLAMP, ProgressBar, SAFE } from "../shared";
-import { EditProps, EditSceneProps, EditVideo, beatPulseAt } from "../editShared";
+import { EditProps, EditSceneProps, EditVideo, MediaLayer, beatPulseAt } from "../editShared";
 
 const { fontFamily: playfair } = loadPlayfair("normal", { weights: ["600"], subsets: ["latin"] });
 const BRAND_FONT = `${playfair}, Georgia, serif`;
 
 export const CINEMATIC_OVERLAP = 8;
 
-const Scene: React.FC<EditSceneProps> = ({ src, seg, index, totalFrames, beatFrames, brand }) => {
+const Scene: React.FC<EditSceneProps> = ({ src, media, seg, index, totalFrames, beatFrames, brand }) => {
   const frame = useCurrentFrame();
   const g = seg.start + frame;
   const color = brand.color;
@@ -32,8 +32,10 @@ const Scene: React.FC<EditSceneProps> = ({ src, seg, index, totalFrames, beatFra
 
   return (
     <AbsoluteFill style={{ opacity: fadeIn, overflow: "hidden", backgroundColor: "#050403" }}>
-      <Img
+      <MediaLayer
         src={src}
+        media={media}
+        seg={seg}
         style={{
           position: "absolute",
           width: "100%",

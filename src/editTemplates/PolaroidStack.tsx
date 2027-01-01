@@ -1,8 +1,8 @@
 import React from "react";
-import { AbsoluteFill, Img, interpolate, random, spring, useCurrentFrame, useVideoConfig } from "remotion";
+import { AbsoluteFill, interpolate, random, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import { loadFont as loadCaveat } from "@remotion/google-fonts/Caveat";
 import { CLAMP, ProgressBar } from "../shared";
-import { EditProps, EditSceneProps, EditVideo, beatPulseAt } from "../editShared";
+import { EditProps, EditSceneProps, EditVideo, MediaLayer, beatPulseAt } from "../editShared";
 
 const { fontFamily: caveat } = loadCaveat("normal", { weights: ["700"], subsets: ["latin"] });
 const HAND_FONT = `${caveat}, 'Comic Sans MS', cursive`;
@@ -10,7 +10,7 @@ const HAND_FONT = `${caveat}, 'Comic Sans MS', cursive`;
 // Har polaroid itne extra frames screen pe rehta hai, taaki naye cards uske upar girke "pile" bane
 export const POLAROID_OVERLAP = 72;
 
-const Scene: React.FC<EditSceneProps> = ({ src, seg, index, total, totalFrames, beatFrames, brand }) => {
+const Scene: React.FC<EditSceneProps> = ({ src, media, seg, index, total, totalFrames, beatFrames, brand }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const g = seg.start + frame;
@@ -35,6 +35,8 @@ const Scene: React.FC<EditSceneProps> = ({ src, seg, index, total, totalFrames, 
   const aged = isLast ? 0 : interpolate(frame, [seg.duration, span], [0, 1], CLAMP);
   const fadeOut = isLast ? 1 : interpolate(frame, [span - 8, span], [1, 0], CLAMP);
   const landFlash = interpolate(frame, [4, 9], [0.0, 0], CLAMP);
+  // Naya card aane ke baad peeche pade polaroid ko still thumbnail pe shift karo (RAM protection)
+  const useStill = !isLast && frame >= seg.duration + 6;
 
   return (
     <AbsoluteFill style={{ opacity: fadeOut }}>
@@ -65,9 +67,15 @@ const Scene: React.FC<EditSceneProps> = ({ src, seg, index, total, totalFrames, 
             boxShadow: "0 2px 6px rgba(0,0,0,0.25)",
           }}
         />
-        {/* photo */}
+        {/* photo / clip */}
         <div style={{ position: "absolute", left: 36, top: 36, width: 748, height: 800, overflow: "hidden", backgroundColor: "#222" }}>
-          <Img src={src} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+          <MediaLayer
+            src={src}
+            media={media}
+            seg={seg}
+            still={useStill}
+            style={{ width: "100%", height: "100%", objectFit: "cover" }}
+          />
           <AbsoluteFill
             style={{
               background: "linear-gradient(180deg, rgba(255,255,255,0.10) 0%, transparent 30%, rgba(0,0,0,0.15) 100%)",

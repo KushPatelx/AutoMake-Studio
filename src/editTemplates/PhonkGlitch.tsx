@@ -1,9 +1,9 @@
 import React from "react";
-import { AbsoluteFill, Img, interpolate, random, useCurrentFrame } from "remotion";
+import { AbsoluteFill, interpolate, random, useCurrentFrame } from "remotion";
 import { loadFont as loadAnton } from "@remotion/google-fonts/Anton";
 import { loadFont as loadMono } from "@remotion/google-fonts/ShareTechMono";
 import { CLAMP, ProgressBar, SAFE } from "../shared";
-import { EditProps, EditSceneProps, EditVideo, beatPulseAt } from "../editShared";
+import { EditProps, EditSceneProps, EditVideo, MediaLayer, beatPulseAt } from "../editShared";
 
 const { fontFamily: anton } = loadAnton("normal", { weights: ["400"], subsets: ["latin"] });
 const { fontFamily: mono } = loadMono("normal", { weights: ["400"], subsets: ["latin"] });
@@ -12,7 +12,7 @@ const MONO_FONT = `${mono}, 'Courier New', monospace`;
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
-const Scene: React.FC<EditSceneProps> = ({ src, seg, index, total, totalFrames, beatFrames, brand }) => {
+const Scene: React.FC<EditSceneProps> = ({ src, media, seg, index, total, totalFrames, beatFrames, brand }) => {
   const frame = useCurrentFrame();
   const g = seg.start + frame;
   const color = brand.color;
@@ -42,8 +42,10 @@ const Scene: React.FC<EditSceneProps> = ({ src, seg, index, total, totalFrames, 
   return (
     <AbsoluteFill style={{ backgroundColor: "#000", overflow: "hidden" }}>
       <AbsoluteFill style={{ transform: `translate(${sx}px, ${sy}px)` }}>
-        <Img
+        <MediaLayer
           src={src}
+          media={media}
+          seg={seg}
           style={{
             width: "100%",
             height: "100%",
@@ -57,7 +59,8 @@ const Scene: React.FC<EditSceneProps> = ({ src, seg, index, total, totalFrames, 
       {/* grade + vignette + scanlines */}
       <AbsoluteFill
         style={{
-          background: `linear-gradient(180deg, rgba(0,0,0,0.45) 0%, transparent 25%, transparent 65%, rgba(0,0,0,0.55) 100%), radial-gradient(circle, transparent 55%, rgba(0,0,0,0.6) 100%)`,
+          background:
+            "linear-gradient(180deg, rgba(0,0,0,0.45) 0%, transparent 25%, transparent 65%, rgba(0,0,0,0.55) 100%), radial-gradient(circle, transparent 55%, rgba(0,0,0,0.6) 100%)",
         }}
       />
       <AbsoluteFill
