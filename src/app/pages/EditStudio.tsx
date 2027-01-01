@@ -35,6 +35,7 @@ import { API, downloadHref } from "../config";
 import { useServerInfo } from "../serverInfo";
 import { InfoTip } from "../InfoTip";
 import { SongPlayer } from "../SongPlayer";
+import { ClipLibrary } from "../ClipLibrary";
 import { fmtClock } from "../songTime";
 import { estimateRender, fmtDuration, recordRender, useRenderClock } from "../renderTime";
 import { useProject } from "../useProject";
@@ -1678,6 +1679,20 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
               Pick a faster cut (fewer beats per cut) to fit them all.
             </div>
           )}
+        </Section>
+
+        {/* 4 clips (beta): abhi sirf library, edit me use agle update me */}
+        <Section
+          n={4}
+          title="Clips (beta)"
+          tip={
+            <>
+              Video clips are prepared here first. Soon you will be able to use them as cuts in your edit, next to your
+              images.
+            </>
+          }
+        >
+          <ClipLibrary active={active} />
         </Section>
         </fieldset>
       </div>

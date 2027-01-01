@@ -7,6 +7,7 @@ import os from "os";
 import { fileURLToPath } from "url";
 import { bundle } from "@remotion/bundler";
 import { selectComposition, renderMedia } from "@remotion/renderer";
+import { findFfmpeg, probeVideo, makeProxy, makeThumb } from "./clips.mjs";
 
 // Project root hamesha server file se nikalo (terminal kisi bhi folder se khula ho)
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -29,6 +30,8 @@ const EDIT_TEMPLATE_DIR = path.join(ROOT, "src", "CustomEditTemplates");
 const EDIT_REGISTRY_FILE = path.join(EDIT_TEMPLATE_DIR, "registry.ts");
 
 fs.mkdirSync(PROJECT_DIR, { recursive: true });
+const CLIPS_DIR = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "clips");
+fs.mkdirSync(path.join(CLIPS_DIR, "_tmp"), { recursive: true });
 for (const d of [IMG_DIR, AUDIO_DIR, EDIT_IMG_DIR, EDIT_AUDIO_DIR, FACTS_IMG_DIR, FACTS_AUDIO_DIR, TEMPLATE_DIR, EDIT_TEMPLATE_DIR, RENDER_DIR]) {
   fs.mkdirSync(d, { recursive: true });
 }
@@ -717,6 +720,203 @@ app.delete("/api/projects/:id", (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------- clips (video library)
+// Upload hote hi ek halka proxy banta hai (H.264, constant 30 fps, max 1920) + thumbnail. Original delete ho jata hai.
+let ffmpegInfo = await findFfmpeg(ROOT);
+console.log(
+  ffmpegInfo.error
+    ? `ffmpeg: NAHI MILA (clips band rahenge). ${ffmpegInfo.notes.join(" | ")}`
+    : `ffmpeg OK: ${ffmpegInfo.source}`,
+);
+
+const CID_RE = /^c_[a-z0-9]{6,40}$/;
+const CLIP_EXT = new Set([".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".mpg", ".mpeg", ".3gp"]);
+const MAX_CLIP_SEC = 600;
+const clipPath = (id) => path.join(CLIPS_DIR, id);
+const clipMetaFile = (id) => path.join(clipPath(id), "meta.json");
+const readClip = (id) => JSON.parse(fs.readFileSync(clipMetaFile(id), "utf8"));
+const writeClip = (id, meta) => writeJsonAtomic(clipMetaFile(id), meta);
+const liveProgress = new Map(); // id -> 0..1 (disk pe baar baar nahi likhte)
+const clipQueue = [];
+let clipWorking = false;
+
+// Server restart ke waqt jo clips beech me atak gaye the unhe error mark karo
+function recoverClips() {
+  for (const e of fs.readdirSync(CLIPS_DIR, { withFileTypes: true })) {
+    if (!e.isDirectory() || !CID_RE.test(e.name)) continue;
+    try {
+      const m = readClip(e.name);
+      if (m.status === "queued" || m.status === "processing") {
+        m.status = "error";
+        m.error = "Server band ho gaya tha jab ye process ho raha tha. Dobara upload karo.";
+        writeClip(e.name, m);
+        for (const f of fs.readdirSync(clipPath(e.name))) {
+          if (f.startsWith("source")) fs.rmSync(path.join(clipPath(e.name), f), { force: true });
+        }
+      }
+    } catch {}
+  }
+}
+recoverClips();
+
+async function processClip(id) {
+  const dir = clipPath(id);
+  const meta = readClip(id);
+  const sourceFile = fs.readdirSync(dir).find((f) => f.startsWith("source"));
+  const finish = (patch) => {
+    liveProgress.delete(id);
+    writeClip(id, { ...readClip(id), ...patch });
+    if (sourceFile) fs.rmSync(path.join(dir, sourceFile), { force: true });
+  };
+  try {
+    if (!sourceFile) throw new Error("Original file nahi mili");
+    const src = path.join(dir, sourceFile);
+    meta.status = "processing";
+    writeClip(id, meta);
+    liveProgress.set(id, 0);
+
+    const info = await probeVideo(ffmpegInfo.ffprobe, src);
+    if (info.duration < 0.3) throw new Error("Clip bahut chhoti hai");
+    if (info.duration > MAX_CLIP_SEC) throw new Error(`Clip ${MAX_CLIP_SEC / 60} minute se badi hai, pehle chhoti karo`);
+
+    const proxy = path.join(dir, "proxy.mp4");
+    await makeProxy({
+      ffmpeg: ffmpegInfo.ffmpeg,
+      input: src,
+      output: proxy,
+      duration: info.duration,
+      hasAudio: info.hasAudio,
+      onProgress: (p) => liveProgress.set(id, p),
+    });
+    await makeThumb({ ffmpeg: ffmpegInfo.ffmpeg, input: proxy, output: path.join(dir, "thumb.jpg"), duration: info.duration });
+    const out = await probeVideo(ffmpegInfo.ffprobe, proxy);
+    finish({
+      status: "ready",
+      progress: 1,
+      duration: Math.round(out.duration * 100) / 100,
+      width: out.width,
+      height: out.height,
+      fps: out.fps,
+      hasAudio: out.hasAudio,
+      hdr: info.hdr,
+      proxySize: fs.statSync(proxy).size,
+    });
+  } catch (e) {
+    console.error("clip error:", id, e.message);
+    try {
+      fs.rmSync(path.join(dir, "proxy.mp4"), { force: true });
+    } catch {}
+    finish({ status: "error", error: String(e.message).slice(0, 300) });
+  }
+}
+
+async function pumpClips() {
+  if (clipWorking) return;
+  clipWorking = true;
+  while (clipQueue.length) {
+    const id = clipQueue.shift();
+    await processClip(id);
+  }
+  clipWorking = false;
+}
+
+const clipUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, path.join(CLIPS_DIR, "_tmp")),
+    filename: (req, file, cb) =>
+      cb(null, `${Date.now()}_${Math.random().toString(36).slice(2, 8)}${path.extname(file.originalname).toLowerCase()}`),
+  }),
+  limits: { fileSize: 2 * 1024 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => cb(null, CLIP_EXT.has(path.extname(file.originalname).toLowerCase())),
+});
+
+app.get("/api/clips/status", async (req, res) => {
+  if (req.query.refresh) ffmpegInfo = await findFfmpeg(ROOT);
+  res.json({
+    available: Boolean(ffmpegInfo.ffmpeg),
+    source: ffmpegInfo.source,
+    version: ffmpegInfo.version,
+    notes: ffmpegInfo.notes || [],
+    platform: process.platform,
+  });
+});
+
+app.get("/api/clips", (req, res) => {
+  const out = [];
+  for (const e of fs.readdirSync(CLIPS_DIR, { withFileTypes: true })) {
+    if (!e.isDirectory() || !CID_RE.test(e.name)) continue;
+    try {
+      const m = readClip(e.name);
+      if (liveProgress.has(e.name)) m.progress = liveProgress.get(e.name);
+      out.push(m);
+    } catch {}
+  }
+  out.sort((a, b) => b.createdAt - a.createdAt);
+  res.json(out);
+});
+
+app.post("/api/clips", clipUpload.single("clip"), (req, res) => {
+  const file = req.file;
+  try {
+    if (!file) {
+      return res.status(400).json({ error: "Video file chahiye (.mp4, .mov, .webm, .mkv...)" });
+    }
+    if (!ffmpegInfo.ffmpeg) {
+      fs.rmSync(file.path, { force: true });
+      return res.status(503).json({ error: "ffmpeg nahi mila, clips abhi use nahi ho sakte" });
+    }
+    const id = `c_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+    fs.mkdirSync(clipPath(id), { recursive: true });
+    fs.renameSync(file.path, path.join(clipPath(id), `source${path.extname(file.path)}`));
+    const meta = {
+      id,
+      name: String(file.originalname || "clip").replace(/[\u0000-\u001f]/g, "").slice(0, 120),
+      status: "queued",
+      progress: 0,
+      size: file.size,
+      createdAt: Date.now(),
+    };
+    writeClip(id, meta);
+    clipQueue.push(id);
+    void pumpClips();
+    res.json(meta);
+  } catch (err) {
+    if (file) fs.rmSync(file.path, { force: true });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/clips/:id/proxy", (req, res) => {
+  if (!CID_RE.test(req.params.id)) return res.status(400).send("Invalid id");
+  const f = path.join(clipPath(req.params.id), "proxy.mp4");
+  if (!fs.existsSync(f)) return res.status(404).send("Not found");
+  res.type("video/mp4").sendFile(f); // Range requests (seek) sendFile khud sambhalta hai
+});
+
+app.get("/api/clips/:id/thumb", (req, res) => {
+  if (!CID_RE.test(req.params.id)) return res.status(400).send("Invalid id");
+  const f = path.join(clipPath(req.params.id), "thumb.jpg");
+  if (!fs.existsSync(f)) return res.status(404).send("Not found");
+  res.type("image/jpeg").sendFile(f);
+});
+
+app.delete("/api/clips/:id", (req, res) => {
+  const id = req.params.id;
+  if (!CID_RE.test(id)) return res.status(400).json({ error: "Invalid id" });
+  try {
+    const m = readClip(id);
+    if (m.status === "processing" || m.status === "queued") {
+      return res.status(409).json({ error: "Process ho rahi hai, thoda ruko" });
+    }
+  } catch {}
+  try {
+    fs.rmSync(clipPath(id), { recursive: true, force: true });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ---------------------------------------------------------------- info + download
 // UI is route se pata lagata hai ki server purane code pe to nahi chal raha, aur bundle cache garam hai ya nahi
 app.get("/api/info", (req, res) => {
@@ -766,36 +966,6 @@ app.get("/api/progress", (req, res) => {
   }, 500);
   req.on("close", () => clearInterval(interval));
 });
-
-// Browser tab band hone pe server khud band (sirf launcher se: AUTOMAKE_AUTOEXIT=1)
-if (process.env.AUTOMAKE_AUTOEXIT) {
-  let clients = 0;
-  let killTimer = null;
-  const GRACE_MS = 15000;
-
-  app.get("/api/alive", (req, res) => {
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache");
-    res.setHeader("Connection", "keep-alive");
-    res.flushHeaders?.();
-    res.write("data: hi\n\n");
-
-    clients++;
-    clearTimeout(killTimer);
-
-    req.on("close", () => {
-      clients--;
-      if (clients > 0) return;
-      const check = () => {
-        if (clients > 0) return;
-        if (busy) { killTimer = setTimeout(check, 5000); return; } // render chal raha ho to ruko
-        console.log("Browser band hua, server band ho raha hai");
-        process.exit(0);
-      };
-      killTimer = setTimeout(check, GRACE_MS);
-    });
-  });
-}
 
 app.listen(4000, () =>
   console.log(`Backend Engine LIVE on Port 4000 (render concurrency: ${CONCURRENCY} of ${CORES} cores)`),
