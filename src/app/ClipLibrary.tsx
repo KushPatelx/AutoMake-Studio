@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, Film, Loader2, Trash2, Upload, X } from "lucide-react";
+import { AlertTriangle, Check, Film, Loader2, Plus, Trash2, Upload, X } from "lucide-react";
 import { clipApi, ClipMeta, FfmpegStatus } from "./clipApi";
 import { fmtClock } from "./songTime";
 import { InfoTip } from "./InfoTip";
@@ -7,15 +7,28 @@ import { InfoTip } from "./InfoTip";
 const fmtSize = (b: number) =>
   b >= 1024 * 1024 * 1024 ? `${(b / 1024 / 1024 / 1024).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1024 / 1024))} MB`;
 
-type Upload = { key: string; name: string; pct: number };
+type UploadItem = { key: string; name: string; pct: number };
 
-// Video clips ki library: upload, halka proxy banne ka progress, thumbnail, preview, delete.
-// Abhi clips edit ke andar use nahi hote (agla update), yahan sirf unhe taiyaar kiya jata hai.
-export const ClipLibrary: React.FC<{ active?: boolean }> = ({ active = true }) => {
+// Video clips ki library: upload, halka proxy banne ka progress, thumbnail, preview, delete, aur "+ Add to Edit".
+export const ClipLibrary: React.FC<{
+  active?: boolean;
+  disabled?: boolean;
+  onAddToEdit?: (clip: ClipMeta) => void;
+  clipCounts?: Record<string, number>;
+  totalClipsInEdit?: number;
+  maxClipsInEdit?: number;
+}> = ({
+  active = true,
+  disabled = false,
+  onAddToEdit,
+  clipCounts = {},
+  totalClipsInEdit = 0,
+  maxClipsInEdit = 30,
+}) => {
   const [status, setStatus] = useState<FfmpegStatus | "offline" | null>(null);
   const [checking, setChecking] = useState(false);
   const [clips, setClips] = useState<ClipMeta[]>([]);
-  const [uploads, setUploads] = useState<Upload[]>([]);
+  const [uploads, setUploads] = useState<UploadItem[]>([]);
   const [message, setMessage] = useState("");
   const [preview, setPreview] = useState<ClipMeta | null>(null);
   const alive = useRef(true);
@@ -87,6 +100,7 @@ export const ClipLibrary: React.FC<{ active?: boolean }> = ({ active = true }) =
   };
 
   const ready = status && status !== "offline" && status.available;
+  const editClipLimitHit = totalClipsInEdit >= maxClipsInEdit;
 
   return (
     <div>
@@ -179,80 +193,106 @@ export const ClipLibrary: React.FC<{ active?: boolean }> = ({ active = true }) =
       )}
 
       {/* ---- library ---- */}
-      <div className="mt-4 text-[11px] text-gray-400 font-bold uppercase tracking-wider flex items-center">
-        Library ({clips.length})
-        <InfoTip title="Clip library">
-          When you add a clip, the app makes a lightweight copy of it (up to 1920 pixels, 30 frames per second) so it
-          plays smoothly and renders faster. Your original file is not changed. Using clips inside the edit comes in the
-          next update.
-        </InfoTip>
+      <div className="mt-4 text-[11px] text-gray-400 font-bold uppercase tracking-wider flex items-center justify-between">
+        <span className="inline-flex items-center">
+          Library ({clips.length})
+          <InfoTip title="Clip library">
+            When you add a clip, the app makes a lightweight 30fps proxy copy so it plays smoothly and renders faster.
+            Press "+ Add to Edit" on any ready clip to add it to Section 2 (you can add the same clip multiple times
+            for different cuts).
+          </InfoTip>
+        </span>
+        {onAddToEdit && (
+          <span className="text-[10px] text-cyan-300 font-bold">
+            In edit: {totalClipsInEdit}/{maxClipsInEdit}
+          </span>
+        )}
       </div>
 
       {clips.length === 0 ? (
         <div className="text-[11px] text-gray-500 mt-2">No clips yet.</div>
       ) : (
         <div className="grid grid-cols-3 gap-2 mt-2">
-          {clips.map((c) => (
-            <div key={c.id} className="rounded-lg overflow-hidden border border-white/10 bg-black/40">
-              <div
-                className={`relative aspect-[9/16] bg-black ${c.status === "ready" ? "cursor-pointer" : ""}`}
-                onClick={() => c.status === "ready" && setPreview(c)}
-              >
-                {c.status === "ready" ? (
-                  <img src={clipApi.thumbUrl(c.id)} className="w-full h-full object-cover" draggable={false} />
-                ) : c.status === "error" ? (
-                  <div className="absolute inset-0 p-2 text-[10px] text-red-300 overflow-hidden">
-                    <AlertTriangle className="w-4 h-4 mb-1" />
-                    {c.error || "Could not process this clip"}
-                  </div>
-                ) : (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-2">
-                    <Loader2 className="w-5 h-5 animate-spin text-[#c4b5fd]" />
-                    <div className="text-[10px] text-gray-300">
-                      {c.status === "queued" ? "Waiting..." : `Preparing ${Math.round(c.progress * 100)}%`}
+          {clips.map((c) => {
+            const used = clipCounts[c.id] || 0;
+            return (
+              <div key={c.id} className="rounded-lg overflow-hidden border border-white/10 bg-black/40 flex flex-col">
+                <div
+                  className={`relative aspect-[9/16] bg-black ${c.status === "ready" ? "cursor-pointer" : ""}`}
+                  onClick={() => c.status === "ready" && setPreview(c)}
+                >
+                  {c.status === "ready" ? (
+                    <img src={clipApi.thumbUrl(c.id)} className="w-full h-full object-cover" draggable={false} />
+                  ) : c.status === "error" ? (
+                    <div className="absolute inset-0 p-2 text-[10px] text-red-300 overflow-hidden">
+                      <AlertTriangle className="w-4 h-4 mb-1" />
+                      {c.error || "Could not process this clip"}
                     </div>
-                    <div className="w-full h-1 rounded bg-white/10 overflow-hidden">
-                      <div className="h-full bg-[#8b5cf6]" style={{ width: `${Math.round(c.progress * 100)}%` }} />
+                  ) : (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-2">
+                      <Loader2 className="w-5 h-5 animate-spin text-[#c4b5fd]" />
+                      <div className="text-[10px] text-gray-300">
+                        {c.status === "queued" ? "Waiting..." : `Preparing ${Math.round(c.progress * 100)}%`}
+                      </div>
+                      <div className="w-full h-1 rounded bg-white/10 overflow-hidden">
+                        <div className="h-full bg-[#8b5cf6]" style={{ width: `${Math.round(c.progress * 100)}%` }} />
+                      </div>
                     </div>
-                  </div>
-                )}
-                {c.status === "ready" && c.duration !== undefined && (
-                  <span className="absolute bottom-1 left-1 text-[10px] font-bold bg-black/70 px-1.5 rounded">
-                    {fmtClock(c.duration)}
-                  </span>
-                )}
-                {c.status === "ready" && (
-                  <span className="absolute top-1 left-1 bg-black/60 rounded p-0.5">
-                    <Film className="w-3 h-3" />
-                  </span>
-                )}
-                {(c.status === "ready" || c.status === "error") && (
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void remove(c);
-                    }}
-                    className="absolute top-1 right-1 bg-black/70 rounded p-1 hover:bg-red-600"
-                    title="Delete clip"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                )}
-              </div>
-              <div className="p-1.5">
-                <div className="text-[10px] font-bold truncate" title={c.name}>
-                  {c.name}
+                  )}
+                  {c.status === "ready" && c.duration !== undefined && (
+                    <span className="absolute bottom-1 left-1 text-[10px] font-bold bg-black/70 px-1.5 rounded">
+                      {fmtClock(c.duration)}
+                    </span>
+                  )}
+                  {c.status === "ready" && (
+                    <span className="absolute top-1 left-1 bg-black/60 rounded p-0.5">
+                      <Film className="w-3 h-3" />
+                    </span>
+                  )}
+                  {used > 0 && (
+                    <span className="absolute bottom-1 right-1 text-[9px] font-black bg-cyan-500 text-black px-1.5 rounded">
+                      x{used}
+                    </span>
+                  )}
+                  {(c.status === "ready" || c.status === "error") && (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void remove(c);
+                      }}
+                      className="absolute top-1 right-1 bg-black/70 rounded p-1 hover:bg-red-600"
+                      title="Delete clip"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  )}
                 </div>
-                {c.status === "ready" && (
-                  <div className="text-[9px] text-gray-500">
-                    {c.width}x{c.height} &middot; {c.fps}fps &middot; {fmtSize(c.size)}
-                    {c.hasAudio === false && " &middot; no sound"}
-                    {c.hdr && <span className="text-amber-400"> &middot; HDR (colors may look flat)</span>}
+                <div className="p-1.5 flex-1 flex flex-col justify-between gap-1.5">
+                  <div>
+                    <div className="text-[10px] font-bold truncate" title={c.name}>
+                      {c.name}
+                    </div>
+                    {c.status === "ready" && (
+                      <div className="text-[9px] text-gray-500">
+                        {c.width}x{c.height} &middot; {c.fps}fps &middot; {fmtSize(c.size)}
+                        {c.hasAudio === false && " &middot; no sound"}
+                        {c.hdr && <span className="text-amber-400"> &middot; HDR</span>}
+                      </div>
+                    )}
                   </div>
-                )}
+                  {onAddToEdit && c.status === "ready" && (
+                    <button
+                      disabled={disabled || editClipLimitHit}
+                      onClick={() => onAddToEdit(c)}
+                      className="w-full py-1 px-1.5 rounded-md text-[10px] font-bold bg-cyan-500/15 border border-cyan-400/40 text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40 inline-flex items-center justify-center gap-1 transition"
+                    >
+                      <Plus className="w-3 h-3" /> Add to Edit
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

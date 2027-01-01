@@ -54,6 +54,19 @@ app.use("/renders", express.static(RENDER_DIR));
 const NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,40}$/;
 const cleanName = (raw) => String(raw ?? "").replace(/\s+/g, "");
 
+function inspectEditTemplateCode(code) {
+  const clipsReady = /\bMediaLayer\b|<OffthreadVideo\b|<Video\b/.test(code);
+  const hasMathRandom = /\bMath\.random\s*\(/.test(code);
+  const warnings = [];
+  if (!clipsReady) {
+    warnings.push("Uses <Img> instead of <MediaLayer> (video clips will show as static thumbnails).");
+  }
+  if (hasMathRandom) {
+    warnings.push("Found Math.random() - use Remotion random(seed) for deterministic renders.");
+  }
+  return { clipsReady, hasMathRandom, warnings };
+}
+
 // registry.ts ko folder ke hisaab se dobara banata hai (fact aur edit dono ke liye).
 function writeRegistryFor(dir, file) {
   const names = fs
@@ -423,6 +436,7 @@ app.post(
 );
 
 // ---------------------------------------------------------------- EDIT MODE upload + render
+const MAX_EDIT_IMAGES = 50;
 const editStorage = multer.diskStorage({
   destination: (req, file, cb) => {
     if (!req._cleared) {
@@ -441,14 +455,14 @@ const editStorage = multer.diskStorage({
 });
 const editUpload = multer({
   storage: editStorage,
-  limits: { fileSize: 80 * 1024 * 1024, files: 31 },
+  limits: { fileSize: 80 * 1024 * 1024, files: MAX_EDIT_IMAGES + 1 },
 });
 
 app.post(
   "/api/render-edit",
   rejectIfBusy,
   editUpload.fields([
-    { name: "images", maxCount: 30 },
+    { name: "images", maxCount: MAX_EDIT_IMAGES },
     { name: "audio", maxCount: 1 },
   ]),
   (req, res) => {
@@ -460,8 +474,8 @@ app.post(
       if (!/^Edit(Custom)?-[A-Za-z0-9_]+$/.test(String(body.compositionId))) {
         throw new Error("Invalid edit template");
       }
-      if (imageFiles.length < 1 || imageFiles.length > 30) {
-        throw new Error("1 se 30 images chahiye");
+      if (imageFiles.length < 1 || imageFiles.length > MAX_EDIT_IMAGES) {
+        throw new Error(`1 se ${MAX_EDIT_IMAGES} images chahiye`);
       }
 
       const segments = (Array.isArray(body.segments) ? body.segments : [])
@@ -509,7 +523,7 @@ app.post(
 );
 
 // ---------------------------------------------------------------- custom templates (fact + edit)
-async function saveTemplate(req, res, dir, regenerate) {
+async function saveTemplate(req, res, dir, regenerate, isEdit = false) {
   try {
     const name = cleanName(req.body?.name);
     const code = String(req.body?.code ?? "");
@@ -544,7 +558,8 @@ async function saveTemplate(req, res, dir, regenerate) {
 
     fs.writeFileSync(path.join(dir, `${name}.tsx`), code, "utf8");
     regenerate();
-    res.json({ success: true, message: "Template successfully generated!" });
+    const extra = isEdit ? inspectEditTemplateCode(code) : {};
+    res.json({ success: true, message: "Template successfully generated!", ...extra });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: err.message });
@@ -569,9 +584,28 @@ function deleteTemplate(req, res, dir, regenerate) {
   }
 }
 
-app.post("/api/template", (req, res) => saveTemplate(req, res, TEMPLATE_DIR, writeRegistry));
+app.get("/api/edit-templates/meta", (req, res) => {
+  try {
+    const out = {};
+    for (const f of fs.readdirSync(EDIT_TEMPLATE_DIR)) {
+      if (!f.endsWith(".tsx")) continue;
+      const name = f.replace(/\.tsx$/, "");
+      if (!NAME_RE.test(name)) continue;
+      try {
+        const code = fs.readFileSync(path.join(EDIT_TEMPLATE_DIR, f), "utf8");
+        const { clipsReady, hasMathRandom } = inspectEditTemplateCode(code);
+        out[name] = { clipsReady, hasMathRandom };
+      } catch {}
+    }
+    res.json(out);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/template", (req, res) => saveTemplate(req, res, TEMPLATE_DIR, writeRegistry, false));
 app.delete("/api/template/:name", (req, res) => deleteTemplate(req, res, TEMPLATE_DIR, writeRegistry));
-app.post("/api/edit-template", (req, res) => saveTemplate(req, res, EDIT_TEMPLATE_DIR, writeEditRegistry));
+app.post("/api/edit-template", (req, res) => saveTemplate(req, res, EDIT_TEMPLATE_DIR, writeEditRegistry, true));
 app.delete("/api/edit-template/:name", (req, res) =>
   deleteTemplate(req, res, EDIT_TEMPLATE_DIR, writeEditRegistry),
 );

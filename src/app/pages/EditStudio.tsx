@@ -2,16 +2,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Player } from "@remotion/player";
 import {
-  ChevronLeft,
-  ChevronRight,
   Clapperboard,
   Download,
+  Film,
   Image as ImageIcon,
   Loader2,
   Lock,
   Music,
   Unlock,
-  Upload,
   X,
   Zap,
   Check,
@@ -23,8 +21,10 @@ import {
 import { editTemplates } from "../../editTemplates";
 import {
   EDIT_FPS,
+  MAX_EDIT_CLIPS,
   MAX_EDIT_IMAGES,
   MAX_SECTIONS,
+  EditMediaItem,
   EditSegment,
   TempoSection,
   buildTimelineSections,
@@ -36,15 +36,21 @@ import { useServerInfo } from "../serverInfo";
 import { InfoTip } from "../InfoTip";
 import { SongPlayer } from "../SongPlayer";
 import { ClipLibrary } from "../ClipLibrary";
+import { clipApi, ClipMeta } from "../clipApi";
+import {
+  ClipSeqItem,
+  EditMediaDeck,
+  ImageSeqItem,
+  SequenceItem,
+  resolveSequenceMediaAndSegments,
+} from "../EditMediaDeck";
 import { fmtClock } from "../songTime";
 import { estimateRender, fmtDuration, recordRender, useRenderClock } from "../renderTime";
 import { useProject } from "../useProject";
 import { ProjectBar } from "../ProjectBar";
 import { mediaIdOf } from "../projectMedia";
 
-type Pic = { id: string; file: File; url: string };
-
-// Project me jo save hota hai (files alag se, id ke saath)
+// Project me jo save hota hai (files alag se, id ke saath; full clip persistence arrives in Slice 4.4)
 type EditSaved = {
   brandName: string;
   brandColor: string;
@@ -62,6 +68,11 @@ type EditSaved = {
   audioId: string | null;
 };
 
+type CustomTemplateMeta = {
+  clipsReady: boolean;
+  hasMathRandom: boolean;
+};
+
 // Lock ke time ka frozen snapshot: preview aur render dono isi se chalte hain,
 // isliye beech me koi bhi live badlav Player tak nahi pahunchta.
 type Snap = {
@@ -70,6 +81,9 @@ type Snap = {
   compId: string;
   component: React.ComponentType<any>;
   files: File[];
+  hasClips: boolean;
+  clipsReadyTemplate: boolean;
+  media: EditMediaItem[];
   audioFile: File | null;
   bpm: number;
   audioStart: number;
@@ -95,14 +109,13 @@ class EditPreviewBoundary extends React.Component<
         <div className="w-[320px] h-[569px] p-5 text-xs text-red-300 bg-red-950/30 overflow-auto flex flex-col gap-2">
           <b className="text-red-400">Preview me error aaya:</b>
           <span>{this.state.error}</span>
-          <span className="text-gray-400">Unlock karke settings badlo (images ya BPM), phir dobara lock karo.</span>
+          <span className="text-gray-400">Unlock karke settings badlo (media ya BPM), phir dobara lock karo.</span>
         </div>
       );
     }
     return this.props.children;
   }
 }
-
 
 // ---- templates: built-in + custom (custom files lazy load hote hain, kharab file app nahi girayegi)
 type TemplateEntry = {
@@ -357,9 +370,9 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
   const [brandColor, setBrandColor] = useState("#8b5cf6");
   const [templateId, setTemplateId] = useState(editTemplates[0].id);
 
-  const [images, setImages] = useState<Pic[]>([]);
+  // Unified sequence: images (max 50) + clips (max 30) in one ordered deck
+  const [items, setItems] = useState<SequenceItem[]>([]);
   const [processing, setProcessing] = useState(false);
-  const [dragIndex, setDragIndex] = useState<number | null>(null);
 
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
@@ -377,6 +390,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
   const analysisToken = useRef(0);
 
   const [loadedComps, setLoadedComps] = useState<Record<string, React.ComponentType<any>>>({});
+  const [customMeta, setCustomMeta] = useState<Record<string, CustomTemplateMeta>>({});
   const [templateError, setTemplateError] = useState<string | null>(null);
   const [showCustom, setShowCustom] = useState(false);
   const [customName, setCustomName] = useState("");
@@ -397,10 +411,45 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
   const [renderInfo, setRenderInfo] = useState("");
 
   const taps = useRef<number[]>([]);
+  const itemsRef = useRef<SequenceItem[]>(items);
+  itemsRef.current = items;
+  const audioUrlRef = useRef<string | null>(audioUrl);
+  audioUrlRef.current = audioUrl;
 
+  const imageItems = useMemo(
+    () => items.filter((it): it is ImageSeqItem => it.kind === "image"),
+    [items],
+  );
+  const clipItems = useMemo(
+    () => items.filter((it): it is ClipSeqItem => it.kind === "clip"),
+    [items],
+  );
+  const clipCounts = useMemo(() => {
+    const m: Record<string, number> = {};
+    for (const c of clipItems) m[c.clipId] = (m[c.clipId] || 0) + 1;
+    return m;
+  }, [clipItems]);
 
   const template = ALL_TEMPLATES.find((t) => t.id === templateId) || ALL_TEMPLATES[0];
   const templateComp: React.ComponentType<any> | undefined = template.component || loadedComps[template.id];
+  const isClipsReadyTemplate = (t: TemplateEntry) =>
+    !t.custom || Boolean(customMeta[t.name]?.clipsReady);
+
+  // Fetch custom template clips-ready metadata from server
+  useEffect(() => {
+    let alive = true;
+    fetch(`${API}/api/edit-templates/meta`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (alive && data && typeof data === "object") setCustomMeta(data);
+      })
+      .catch(() => {
+        /* server offline: fallback silently */
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // custom template ko lazy load karo
   useEffect(() => {
@@ -426,10 +475,11 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
   const followBeats: number[] | undefined =
     beatMode === "follow" && analysis?.beats && analysis.beats.length > 1 ? analysis.beats : undefined;
 
-  const timeline = useMemo(
+  const baseTimeline = useMemo(
     () =>
       buildTimelineSections({
-        imageCount: images.length,
+        imageCount: items.length,
+        mediaCount: items.length,
         baseBpm: bpm,
         baseBeatsPerCut: beatsPerCut,
         sections,
@@ -437,7 +487,20 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
         totalSeconds: lengthMode,
         trackedBeats: followBeats,
       }),
-    [images.length, bpm, beatsPerCut, sections, audioStart, lengthMode, followBeats],
+    [items.length, bpm, beatsPerCut, sections, audioStart, lengthMode, followBeats],
+  );
+
+  const resolvedSequence = useMemo(
+    () => resolveSequenceMediaAndSegments(items, baseTimeline.segments, EDIT_FPS),
+    [items, baseTimeline.segments],
+  );
+
+  const timeline = useMemo(
+    () => ({
+      ...baseTimeline,
+      segments: resolvedSequence.segments,
+    }),
+    [baseTimeline, resolvedSequence.segments],
   );
 
   const windowSec = timeline.durationInFrames / EDIT_FPS;
@@ -568,7 +631,8 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
 
   const previewProps = useMemo(
     () => ({
-      images: images.map((i) => i.url),
+      images: resolvedSequence.legacyImages,
+      media: resolvedSequence.media,
       segments: timeline.segments,
       audio: audioUrl ?? "none",
       audioStartSec: audioStart,
@@ -577,7 +641,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
       brand: { name: brandName || "AUTOMAKE", color: brandColor },
       durationInFrames: timeline.durationInFrames,
     }),
-    [images, timeline, audioUrl, audioStart, bpm, brandName, brandColor],
+    [resolvedSequence, timeline, audioUrl, audioStart, bpm, brandName, brandColor],
   );
 
   // lock se pehle ye sab theek hona chahiye
@@ -586,14 +650,28 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     if (processing) p.push("Images are still being optimized");
     if (templateError) p.push("This template has an error");
     else if (!templateComp) p.push("Template is loading");
-    if (images.length === 0) p.push("Add at least 1 image");
-    if (images.length > MAX_EDIT_IMAGES) p.push(`Max ${MAX_EDIT_IMAGES} images`);
+    if (items.length === 0) p.push("Add at least 1 image or clip");
+    if (imageItems.length > MAX_EDIT_IMAGES) p.push(`Max ${MAX_EDIT_IMAGES} images`);
+    if (clipItems.length > MAX_EDIT_CLIPS) p.push(`Max ${MAX_EDIT_CLIPS} clips`);
     if (!Number.isFinite(bpm) || bpm < 40 || bpm > 300) p.push("BPM must be between 40 and 300");
     if (timeline.segments.length === 0) p.push("Timeline is empty");
     if (audioFile && audioDur > 0 && audioStart > audioDur - 1) p.push("Music start is past the end of the track");
     if (!/^#[0-9a-fA-F]{6}$/.test(brandColor)) p.push("Pick a valid color");
     return p;
-  }, [processing, templateError, templateComp, images.length, bpm, timeline.segments.length, audioFile, audioDur, audioStart, brandColor]);
+  }, [
+    processing,
+    templateError,
+    templateComp,
+    items.length,
+    imageItems.length,
+    clipItems.length,
+    bpm,
+    timeline.segments.length,
+    audioFile,
+    audioDur,
+    audioStart,
+    brandColor,
+  ]);
 
   const handleLock = () => {
     if (problems.length > 0 || rendering || !templateComp) return;
@@ -603,7 +681,10 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
       templateId: template.id,
       compId: template.compId,
       component: templateComp,
-      files: images.map((i) => i.file),
+      files: imageItems.map((i) => i.file),
+      hasClips: clipItems.length > 0,
+      clipsReadyTemplate: isClipsReadyTemplate(template),
+      media: resolvedSequence.media,
       audioFile,
       bpm,
       audioStart,
@@ -624,19 +705,20 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     setVideoUrl(null);
   };
 
-  // object URLs saaf karo
+  // object URLs saaf karo on unmount
   useEffect(() => {
     return () => {
-      images.forEach((i) => URL.revokeObjectURL(i.url));
-      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      itemsRef.current.forEach((it) => {
+        if (it.kind === "image") URL.revokeObjectURL(it.url);
+      });
+      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ---------------- images
+  // ---------------- unified media (images + clips)
   const addImages = async (list: FileList | null) => {
     if (locked || !list || list.length === 0) return;
-    const room = MAX_EDIT_IMAGES - images.length;
+    const room = MAX_EDIT_IMAGES - imageItems.length;
     if (room <= 0) {
       window.alert(`Max ${MAX_EDIT_IMAGES} images allowed.`);
       return;
@@ -645,32 +727,89 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     if (list.length > room) window.alert(`Sirf ${room} aur images add ho sakti hain (max ${MAX_EDIT_IMAGES}).`);
 
     setProcessing(true);
-    const out: Pic[] = [];
+    const out: ImageSeqItem[] = [];
     const failed: string[] = [];
     for (const f of picked) {
       try {
         const small = await shrinkImage(f);
-        out.push({ id: `${Date.now()}-${Math.random().toString(36).slice(2)}`, file: small, url: URL.createObjectURL(small) });
+        out.push({
+          kind: "image",
+          id: `img-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          file: small,
+          url: URL.createObjectURL(small),
+        });
       } catch {
         failed.push(f.name);
       }
     }
-    setImages((prev) => [...prev, ...out].slice(0, MAX_EDIT_IMAGES));
+    setItems((prev) => [...prev, ...out]);
     setProcessing(false);
     if (failed.length) window.alert(`Ye files nahi khuli (JPG/PNG/WebP use karo): ${failed.join(", ")}`);
   };
 
-  const removeImage = (idx: number) => {
+  const addClipToEdit = (clip: ClipMeta) => {
+    if (locked || clip.status !== "ready") return;
+    if (clipItems.length >= MAX_EDIT_CLIPS) {
+      window.alert(`Max ${MAX_EDIT_CLIPS} clips allowed in one edit.`);
+      return;
+    }
+    setItems((prev) => {
+      const last = prev[prev.length - 1];
+      const sameAsLast = last?.kind === "clip" && last.clipId === clip.id;
+      const entry: ClipSeqItem = {
+        kind: "clip",
+        id: `clp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        clipId: clip.id,
+        name: clip.name,
+        proxyUrl: clipApi.proxyUrl(clip.id),
+        thumbUrl: clipApi.thumbUrl(clip.id),
+        durationSec: clip.duration || 0,
+        hasAudio: clip.hasAudio !== false,
+        inSec: 0,
+        muted: true,
+        volume: 1,
+        overrun: "loop",
+        continuePrev: sameAsLast,
+      };
+      return [...prev, entry];
+    });
+  };
+
+  const updateClipItem = (id: string, patch: Partial<ClipSeqItem>) => {
     if (locked) return;
-    setImages((prev) => {
-      URL.revokeObjectURL(prev[idx].url);
+    setItems((prev) =>
+      prev.map((it) => (it.kind === "clip" && it.id === id ? { ...it, ...patch } : it)),
+    );
+  };
+
+  const duplicateClipItem = (idx: number) => {
+    if (locked || clipItems.length >= MAX_EDIT_CLIPS) return;
+    setItems((prev) => {
+      const srcItem = prev[idx];
+      if (!srcItem || srcItem.kind !== "clip") return prev;
+      const copy: ClipSeqItem = {
+        ...srcItem,
+        id: `clp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        continuePrev: true,
+      };
+      const next = [...prev];
+      next.splice(idx + 1, 0, copy);
+      return next;
+    });
+  };
+
+  const removeItem = (idx: number) => {
+    if (locked) return;
+    setItems((prev) => {
+      const target = prev[idx];
+      if (target?.kind === "image") URL.revokeObjectURL(target.url);
       return prev.filter((_, i) => i !== idx);
     });
   };
 
-  const moveImage = (from: number, to: number) => {
-    if (locked || to < 0 || to >= images.length || from === to) return;
-    setImages((prev) => {
+  const moveItem = (from: number, to: number) => {
+    if (locked || to < 0 || to >= items.length || from === to) return;
+    setItems((prev) => {
       const next = [...prev];
       const [it] = next.splice(from, 1);
       next.splice(to, 0, it);
@@ -678,10 +817,12 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     });
   };
 
-  const clearImages = () => {
+  const clearItems = () => {
     if (locked) return;
-    images.forEach((i) => URL.revokeObjectURL(i.url));
-    setImages([]);
+    items.forEach((it) => {
+      if (it.kind === "image") URL.revokeObjectURL(it.url);
+    });
+    setItems([]);
   };
 
   // ---------------- audio
@@ -778,9 +919,20 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name, code: customCode }),
       });
-      const data = (await res.json()) as { success?: boolean; error?: string };
+      const data = (await res.json()) as {
+        success?: boolean;
+        error?: string;
+        clipsReady?: boolean;
+        warnings?: string[];
+      };
       if (data.success) {
-        window.alert("Template saved! Page reload ho raha hai.");
+        const note =
+          data.warnings && data.warnings.length > 0
+            ? `\n\nNotes:\n- ${data.warnings.join("\n- ")}`
+            : "";
+        window.alert(
+          `Template saved (${data.clipsReady ? "Clips Ready" : "Images Only"})! Page reload ho raha hai.${note}`,
+        );
         setShowCustom(false);
         window.setTimeout(() => window.location.reload(), 600);
       } else {
@@ -806,7 +958,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
 
   // ---------------- render
   const handleRender = async () => {
-    if (!locked || !snap || rendering) return;
+    if (!locked || !snap || rendering || snap.hasClips) return;
     setRendering(true);
     setProgress(0);
     setStatus("uploading");
@@ -902,7 +1054,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
 
   const secs = ((locked && snap ? snap.durationInFrames : timeline.durationInFrames) / EDIT_FPS).toFixed(1);
 
-  // ---------------- projects (autosave)
+  // ---------------- projects (autosave - images; full clip persistence arrives in Slice 4.4)
   const proj = useProject<EditSaved>({
     mode: "edit",
     getState: () => ({
@@ -919,20 +1071,27 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
         analysis,
         beatMode,
         sections,
-        imageIds: images.map((i) => mediaIdOf(i.file)),
+        imageIds: imageItems.map((i) => mediaIdOf(i.file)),
         audioId: audioFile ? mediaIdOf(audioFile) : null,
       },
-      media: [...images.map((i) => i.file), ...(audioFile ? [audioFile] : [])],
+      media: [...imageItems.map((i) => i.file), ...(audioFile ? [audioFile] : [])],
     }),
     applyState: (d, files) => {
-      images.forEach((i) => URL.revokeObjectURL(i.url));
-      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      itemsRef.current.forEach((it) => {
+        if (it.kind === "image") URL.revokeObjectURL(it.url);
+      });
+      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
       analysisToken.current += 1;
-      const pics: Pic[] = (d.imageIds || [])
+      const pics: ImageSeqItem[] = (d.imageIds || [])
         .map((id) => files.get(id))
         .filter((f): f is File => !!f)
-        .map((f) => ({ id: `${Date.now()}-${Math.random().toString(36).slice(2)}`, file: f, url: URL.createObjectURL(f) }));
-      setImages(pics);
+        .map((f) => ({
+          kind: "image",
+          id: `img-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          file: f,
+          url: URL.createObjectURL(f),
+        }));
+      setItems(pics);
       const af = d.audioId ? files.get(d.audioId) ?? null : null;
       setAudioFile(af);
       setAudioUrl(af ? URL.createObjectURL(af) : null);
@@ -957,10 +1116,12 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
       setVideoUrl(null);
     },
     reset: () => {
-      images.forEach((i) => URL.revokeObjectURL(i.url));
-      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      itemsRef.current.forEach((it) => {
+        if (it.kind === "image") URL.revokeObjectURL(it.url);
+      });
+      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
       analysisToken.current += 1;
-      setImages([]);
+      setItems([]);
       setAudioFile(null);
       setAudioUrl(null);
       setAudioDur(0);
@@ -988,7 +1149,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
   // Render se pehle ka estimate (sirf tumhare pichle renders se; record nahi to null)
   const estimate = useMemo(
     () =>
-      locked && snap
+      locked && snap && !snap.hasClips
         ? estimateRender({
             mode: "edit",
             template: snap.compId,
@@ -998,7 +1159,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
           })
         : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [locked, snap?.compId, snap?.durationInFrames, draft, serverInfo.bundleWarm, videoUrl],
+    [locked, snap?.compId, snap?.durationInFrames, snap?.hasClips, draft, serverInfo.bundleWarm, videoUrl],
   );
   const eta = clock.etaSec(progress);
 
@@ -1030,8 +1191,8 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
           title="Look and template"
           tip={
             <>
-              The template decides how every cut looks: zooms, flashes, glitches. The watermark is your channel name
-              shown on the video. You can add your own templates with the button under the list.
+              The template decides how every cut looks: zooms, flashes, glitches. Templates marked "Clips Ready" play
+              full video motion for clips; older "Images Only" templates still work safely using clip thumbnails.
             </>
           }
         >
@@ -1057,46 +1218,58 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
           </div>
 
           <div className="grid sm:grid-cols-2 gap-3">
-            {ALL_TEMPLATES.map((t) => (
-              <div
-                key={t.id}
-                role="button"
-                tabIndex={0}
-                onClick={() => !locked && setTemplateId(t.id)}
-                className={`relative text-left rounded-xl p-4 border transition cursor-pointer ${
-                  templateId === t.id
-                    ? "border-[#8b5cf6] bg-[#8b5cf6]/10"
-                    : "border-white/10 bg-black/30 hover:border-white/30"
-                }`}
-              >
-                <div className="flex items-center justify-between mb-1">
-                  <span className="font-bold">{t.name}</span>
-                  <span className="flex items-center gap-2">
-                    {templateId === t.id && <Check className="w-4 h-4 text-[#c4b5fd]" />}
-                    {t.custom && (
-                      <button
-                        title="Delete custom template"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          deleteCustom(t.name);
-                        }}
-                        className="text-gray-500 hover:text-red-400"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </span>
-                </div>
-                <div className="text-xs text-gray-400 mb-2">{t.description}</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {t.tags.map((tag) => (
-                    <span key={tag} className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/10 text-gray-300">
-                      {tag}
+            {ALL_TEMPLATES.map((t) => {
+              const clipsOk = isClipsReadyTemplate(t);
+              return (
+                <div
+                  key={t.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => !locked && setTemplateId(t.id)}
+                  className={`relative text-left rounded-xl p-4 border transition cursor-pointer ${
+                    templateId === t.id
+                      ? "border-[#8b5cf6] bg-[#8b5cf6]/10"
+                      : "border-white/10 bg-black/30 hover:border-white/30"
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="font-bold truncate pr-2">{t.name}</span>
+                    <span className="flex items-center gap-2 shrink-0">
+                      {templateId === t.id && <Check className="w-4 h-4 text-[#c4b5fd]" />}
+                      {t.custom && (
+                        <button
+                          title="Delete custom template"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteCustom(t.name);
+                          }}
+                          className="text-gray-500 hover:text-red-400"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </span>
-                  ))}
+                  </div>
+                  <div className="text-xs text-gray-400 mb-2">{t.description}</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                        clipsOk
+                          ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/30"
+                          : "bg-white/5 text-gray-400 border border-white/10"
+                      }`}
+                    >
+                      {clipsOk ? "Clips Ready" : "Images Only"}
+                    </span>
+                    {t.tags.map((tag) => (
+                      <span key={tag} className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/10 text-gray-300">
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
           {templateError && (
             <div className="text-[11px] text-red-300 bg-red-950/30 rounded-lg p-2 mt-3 break-words">{templateError}</div>
@@ -1109,84 +1282,36 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
           </button>
         </Section>
 
-        {/* 2 images */}
+        {/* 2 unified edit sequence (images + clips) */}
         <Section
           n={2}
-          title={`Images (${images.length}/${MAX_EDIT_IMAGES})`}
+          title={`Edit sequence (${imageItems.length}/${MAX_EDIT_IMAGES} imgs, ${clipItems.length}/${MAX_EDIT_CLIPS} clips)`}
           tip={
             <>
-              The video cuts from one image to the next in the order shown here. Drag to reorder. Images are
-              resized to 1080x1920 in your browser so the render stays fast.
+              The video cuts from one item to the next in this exact order. Mix images and video clips freely, drag to
+              reorder, and click any clip card to trim its start time, unmute/adjust volume, or set loop/hold.
             </>
           }
           right={
-            images.length > 0 ? (
-              <button onClick={clearImages} className="text-xs text-gray-400 hover:text-red-400">
-                Clear all
+            items.length > 0 ? (
+              <button onClick={clearItems} className="text-xs text-gray-400 hover:text-red-400">
+                Clear sequence
               </button>
             ) : undefined
           }
         >
-          <label
-            className={`flex flex-col items-center justify-center gap-2 border-2 border-dashed rounded-xl p-6 cursor-pointer transition ${
-              images.length >= MAX_EDIT_IMAGES ? "opacity-40 pointer-events-none" : "border-white/20 hover:border-[#8b5cf6]"
-            }`}
-          >
-            {processing ? <Loader2 className="w-6 h-6 animate-spin text-[#c4b5fd]" /> : <Upload className="w-6 h-6 text-[#c4b5fd]" />}
-            <span className="text-sm font-bold">{processing ? "Optimizing images..." : "Click to add images"}</span>
-            <span className="text-[11px] text-gray-500">JPG, PNG or WebP. Resized to 1080x1920 for faster render.</span>
-            <input
-              type="file"
-              accept="image/jpeg,image/png,image/webp"
-              multiple
-              className="hidden"
-              onChange={(e) => {
-                addImages(e.target.files);
-                e.target.value = "";
-              }}
-            />
-          </label>
-
-          {images.length > 0 && (
-            <>
-              <div className="grid grid-cols-4 sm:grid-cols-5 gap-2 mt-4">
-                {images.map((img, i) => (
-                  <div
-                    key={img.id}
-                    draggable={!locked}
-                    onDragStart={() => !locked && setDragIndex(i)}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={() => {
-                      if (dragIndex !== null) moveImage(dragIndex, i);
-                      setDragIndex(null);
-                    }}
-                    className={`relative aspect-[9/16] rounded-lg overflow-hidden border cursor-grab ${
-                      dragIndex === i ? "border-[#8b5cf6] opacity-50" : "border-white/15"
-                    }`}
-                  >
-                    <img src={img.url} className="w-full h-full object-cover" draggable={false} />
-                    <span className="absolute top-1 left-1 text-[10px] font-black bg-black/70 px-1.5 rounded">{i + 1}</span>
-                    <button
-                      onClick={() => removeImage(i)}
-                      className="absolute top-1 right-1 bg-black/70 rounded p-0.5 hover:bg-red-600"
-                      title="Remove"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                    <div className="absolute bottom-0 inset-x-0 flex justify-between bg-black/60">
-                      <button onClick={() => moveImage(i, i - 1)} className="p-0.5 hover:text-[#c4b5fd]" title="Move left">
-                        <ChevronLeft className="w-4 h-4" />
-                      </button>
-                      <button onClick={() => moveImage(i, i + 1)} className="p-0.5 hover:text-[#c4b5fd]" title="Move right">
-                        <ChevronRight className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-              <div className="text-[11px] text-gray-500 mt-2">Drag to reorder, or use the arrows.</div>
-            </>
-          )}
+          <EditMediaDeck
+            items={items}
+            imageCount={imageItems.length}
+            clipCount={clipItems.length}
+            processing={processing}
+            locked={locked}
+            onAddImages={addImages}
+            onRemove={removeItem}
+            onMove={moveItem}
+            onUpdateClip={updateClipItem}
+            onDuplicateClip={duplicateClipItem}
+          />
         </Section>
 
         {/* 3 music + timing */}
@@ -1441,7 +1566,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
               <label className="text-[11px] text-gray-400 font-bold uppercase tracking-wider">
                 Cut every
                 <InfoTip title="Cut every">
-                  How many beats each image stays on screen. 1 beat is very fast and aggressive, 4 beats is slow and
+                  How many beats each image or clip stays on screen. 1 beat is very fast and aggressive, 4 beats is slow and
                   smooth.
                 </InfoTip>
               </label>
@@ -1651,7 +1776,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
           <label className="text-[11px] text-gray-400 font-bold uppercase tracking-wider">
             Video length
             <InfoTip title="Video length">
-              Auto shows each image once. A fixed length (15s to 60s) repeats your images in a loop until the video
+              Auto shows each item once. A fixed length (15s to 60s) repeats your sequence in a loop until the video
               is that long. The maximum is 60 seconds.
             </InfoTip>
           </label>
@@ -1671,28 +1796,35 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
             ))}
           </div>
           <div className="text-[11px] text-gray-500 mt-2">
-            Auto = one cut per image. A fixed length repeats your images in a loop.
+            Auto = one cut per item. A fixed length repeats your sequence in a loop.
           </div>
-          {lengthMode === null && images.length > timeline.segments.length && (
+          {lengthMode === null && items.length > timeline.segments.length && (
             <div className="text-[11px] text-amber-400 mt-2">
-              Max video length is 60s, so the last {images.length - timeline.segments.length} image(s) are not used.
+              Max video length is 60s, so the last {items.length - timeline.segments.length} item(s) are not used.
               Pick a faster cut (fewer beats per cut) to fit them all.
             </div>
           )}
         </Section>
 
-        {/* 4 clips (beta): abhi sirf library, edit me use agle update me */}
+        {/* 4 clip library: upload + "+ Add to Edit" */}
         <Section
           n={4}
-          title="Clips (beta)"
+          title="Clip library"
           tip={
             <>
-              Video clips are prepared here first. Soon you will be able to use them as cuts in your edit, next to your
-              images.
+              Upload reusable video clips here. Once a clip is ready, press "+ Add to Edit" to insert it into your Edit
+              Sequence (Section 2).
             </>
           }
         >
-          <ClipLibrary active={active} />
+          <ClipLibrary
+            active={active}
+            disabled={locked}
+            onAddToEdit={addClipToEdit}
+            clipCounts={clipCounts}
+            totalClipsInEdit={clipItems.length}
+            maxClipsInEdit={MAX_EDIT_CLIPS}
+          />
         </Section>
         </fieldset>
       </div>
@@ -1744,8 +1876,13 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
 
         <div className="mt-4 text-xs text-gray-400 flex flex-wrap justify-center gap-x-4 gap-y-1">
           <span className="inline-flex items-center gap-1">
-            <ImageIcon className="w-3.5 h-3.5" /> {images.length} images
+            <ImageIcon className="w-3.5 h-3.5" /> {imageItems.length} images
           </span>
+          {clipItems.length > 0 && (
+            <span className="inline-flex items-center gap-1 text-cyan-300">
+              <Film className="w-3.5 h-3.5" /> {clipItems.length} clips
+            </span>
+          )}
           <span>{timeline.segments.length} cuts</span>
           <span>{secs}s total</span>
           <span>
@@ -1754,6 +1891,16 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
         </div>
 
         <div className="w-full max-w-[420px] mt-6 space-y-3">
+          {locked && snap && snap.hasClips && !snap.clipsReadyTemplate && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                This template is marked <b>Images Only</b>, so clips show as static thumbnails. Switch to a{" "}
+                <b>Clips Ready</b> template for full video motion.
+              </span>
+            </div>
+          )}
+
           {!locked ? (
             <button
               onClick={handleLock}
@@ -1810,29 +1957,48 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
             </>
           ) : (
             <>
-              <label className="flex items-center gap-2 text-xs text-gray-400 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={draft}
-                  onChange={(e) => setDraft(e.target.checked)}
-                  className="accent-[#8b5cf6]"
-                />
-                Draft mode (much faster, half size, for testing)
-                <InfoTip title="Draft mode">
-                  Renders at half size (540x960) with quick compression, so it finishes much faster. Use it to test
-                  your edit. For the video you upload, turn it off and render the full quality version.
-                </InfoTip>
-              </label>
-              <div className="text-[11px] text-gray-500">
-                {estimate
-                  ? `Estimated time: about ${fmtDuration(estimate.totalSec)} (${estimate.label})`
-                  : "Estimated time: appears after your first render"}
-              </div>
+              {snap?.hasClips ? (
+                <div className="rounded-xl border border-cyan-400/35 bg-cyan-500/10 p-3 text-xs text-cyan-100">
+                  <b>Clip rendering arrives in Slice 4.2.</b> Live preview with clips works right now; unlock and
+                  remove clips if you want to render an image-only edit today.
+                </div>
+              ) : (
+                <>
+                  <label className="flex items-center gap-2 text-xs text-gray-400 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={draft}
+                      onChange={(e) => setDraft(e.target.checked)}
+                      className="accent-[#8b5cf6]"
+                    />
+                    Draft mode (much faster, half size, for testing)
+                    <InfoTip title="Draft mode">
+                      Renders at half size (540x960) with quick compression, so it finishes much faster. Use it to test
+                      your edit. For the video you upload, turn it off and render the full quality version.
+                    </InfoTip>
+                  </label>
+                  <div className="text-[11px] text-gray-500">
+                    {estimate
+                      ? `Estimated time: about ${fmtDuration(estimate.totalSec)} (${estimate.label})`
+                      : "Estimated time: appears after your first render"}
+                  </div>
+                </>
+              )}
               <button
                 onClick={handleRender}
-                className="w-full flex items-center justify-center gap-2 py-4 rounded-xl font-black bg-gradient-to-r from-[#8b5cf6] to-[#ec4899] hover:opacity-90 transition"
+                disabled={Boolean(snap?.hasClips)}
+                className={`w-full flex items-center justify-center gap-2 py-4 rounded-xl font-black transition ${
+                  snap?.hasClips
+                    ? "bg-gray-800 text-gray-500 cursor-not-allowed"
+                    : "bg-gradient-to-r from-[#8b5cf6] to-[#ec4899] hover:opacity-90"
+                }`}
               >
-                <Clapperboard className="w-5 h-5" /> {draft ? "RENDER DRAFT (FAST)" : "RENDER FINAL VIDEO"}
+                <Clapperboard className="w-5 h-5" />
+                {snap?.hasClips
+                  ? "CLIP RENDER COMING IN 4.2"
+                  : draft
+                    ? "RENDER DRAFT (FAST)"
+                    : "RENDER FINAL VIDEO"}
               </button>
               <button
                 onClick={handleUnlock}
