@@ -14,6 +14,7 @@ export const ClipLibrary: React.FC<{
   active?: boolean;
   disabled?: boolean;
   onAddToEdit?: (clip: ClipMeta) => void;
+  onClipsChange?: (clips: ClipMeta[]) => void;
   clipCounts?: Record<string, number>;
   totalClipsInEdit?: number;
   maxClipsInEdit?: number;
@@ -21,6 +22,7 @@ export const ClipLibrary: React.FC<{
   active = true,
   disabled = false,
   onAddToEdit,
+  onClipsChange,
   clipCounts = {},
   totalClipsInEdit = 0,
   maxClipsInEdit = 30,
@@ -32,6 +34,8 @@ export const ClipLibrary: React.FC<{
   const [message, setMessage] = useState("");
   const [preview, setPreview] = useState<ClipMeta | null>(null);
   const alive = useRef(true);
+  const onClipsChangeRef = useRef(onClipsChange);
+  onClipsChangeRef.current = onClipsChange;
 
   useEffect(() => {
     alive.current = true;
@@ -43,7 +47,10 @@ export const ClipLibrary: React.FC<{
   const refreshList = useCallback(async () => {
     try {
       const l = await clipApi.list();
-      if (alive.current) setClips(l);
+      if (alive.current) {
+        setClips(l);
+        onClipsChangeRef.current?.(l);
+      }
     } catch {
       /* server offline: purani list dikhti rahe */
     }

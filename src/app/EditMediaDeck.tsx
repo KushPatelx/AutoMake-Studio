@@ -1,13 +1,16 @@
 import React, { useMemo, useState } from "react";
 import {
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   Copy,
   Film,
   Link2,
   Loader2,
+  RefreshCw,
   Repeat,
   Square,
+  Trash2,
   Upload,
   Volume2,
   VolumeX,
@@ -20,6 +23,7 @@ import {
   MAX_EDIT_CLIPS,
   MAX_EDIT_IMAGES,
 } from "../editShared";
+import { ClipMeta } from "./clipApi";
 import { fmtClock } from "./songTime";
 
 export type ImageSeqItem = {
@@ -43,6 +47,7 @@ export type ClipSeqItem = {
   volume: number; // 0..1
   overrun: "loop" | "hold";
   continuePrev: boolean;
+  missing?: boolean; // runtime flag when clipId is no longer in the global clip library
 };
 
 export type SequenceItem = ImageSeqItem | ClipSeqItem;
@@ -117,6 +122,7 @@ export const EditMediaDeck: React.FC<{
   items: SequenceItem[];
   imageCount: number;
   clipCount: number;
+  availableClips: ClipMeta[];
   processing: boolean;
   locked: boolean;
   onAddImages: (files: FileList | null) => void;
@@ -124,10 +130,13 @@ export const EditMediaDeck: React.FC<{
   onMove: (from: number, to: number) => void;
   onUpdateClip: (id: string, patch: Partial<ClipSeqItem>) => void;
   onDuplicateClip: (idx: number) => void;
+  onReplaceClip: (id: string, clip: ClipMeta) => void;
+  onRemoveMissingClips: () => void;
 }> = ({
   items,
   imageCount,
   clipCount,
+  availableClips,
   processing,
   locked,
   onAddImages,
@@ -135,9 +144,21 @@ export const EditMediaDeck: React.FC<{
   onMove,
   onUpdateClip,
   onDuplicateClip,
+  onReplaceClip,
+  onRemoveMissingClips,
 }) => {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [replaceChoice, setReplaceChoice] = useState<string>("");
+
+  const readyClips = useMemo(
+    () => availableClips.filter((c) => c.status === "ready"),
+    [availableClips],
+  );
+  const missingCount = useMemo(
+    () => items.filter((it) => it.kind === "clip" && it.missing).length,
+    [items],
+  );
 
   const selectedIndex = useMemo(
     () => items.findIndex((it) => it.kind === "clip" && it.id === selectedClipId),
@@ -151,14 +172,37 @@ export const EditMediaDeck: React.FC<{
   const prevItem = selectedIndex > 0 ? items[selectedIndex - 1] : null;
   const canContinuePrev =
     !!selectedClip &&
+    !selectedClip.missing &&
     !!prevItem &&
     prevItem.kind === "clip" &&
+    !prevItem.missing &&
     prevItem.clipId === selectedClip.clipId;
 
   const maxTrim = selectedClip ? Math.max(0, round2(selectedClip.durationSec - 0.15)) : 0;
 
   return (
     <div>
+      {missingCount > 0 && (
+        <div className="mb-3 rounded-xl border border-red-500/45 bg-red-950/35 p-3 text-xs text-red-100 flex items-center justify-between gap-3">
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+            <span>
+              <b>{missingCount} clip{missingCount > 1 ? "s" : ""}</b> in this project {missingCount > 1 ? "are" : "is"}{" "}
+              missing from your Clip Library. Click any red card to replace it, or remove missing cuts.
+            </span>
+          </div>
+          <button
+            onClick={() => {
+              setSelectedClipId(null);
+              onRemoveMissingClips();
+            }}
+            className="shrink-0 text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-red-500/20 border border-red-400/40 text-red-100 hover:bg-red-500/30"
+          >
+            Remove missing
+          </button>
+        </div>
+      )}
+
       <label
         className={`flex flex-col items-center justify-center gap-2 border-2 border-dashed rounded-xl p-5 cursor-pointer transition ${
           imageCount >= MAX_EDIT_IMAGES
@@ -195,9 +239,15 @@ export const EditMediaDeck: React.FC<{
           <div className="grid grid-cols-4 sm:grid-cols-5 gap-2 mt-4">
             {items.map((it, i) => {
               const isClip = it.kind === "clip";
+              const isMissing = isClip && Boolean(it.missing);
               const isSelected = isClip && it.id === selectedClipId;
               const prevSame =
-                isClip && i > 0 && items[i - 1].kind === "clip" && (items[i - 1] as ClipSeqItem).clipId === it.clipId;
+                isClip &&
+                !isMissing &&
+                i > 0 &&
+                items[i - 1].kind === "clip" &&
+                !(items[i - 1] as ClipSeqItem).missing &&
+                (items[i - 1] as ClipSeqItem).clipId === it.clipId;
               return (
                 <div
                   key={it.id}
@@ -209,27 +259,44 @@ export const EditMediaDeck: React.FC<{
                     setDragIndex(null);
                   }}
                   onClick={() => {
-                    if (isClip) setSelectedClipId((cur) => (cur === it.id ? null : it.id));
+                    if (isClip) {
+                      setSelectedClipId((cur) => (cur === it.id ? null : it.id));
+                      setReplaceChoice(readyClips[0]?.id || "");
+                    }
                   }}
                   className={`relative aspect-[9/16] rounded-lg overflow-hidden border transition ${
                     dragIndex === i
                       ? "border-[#8b5cf6] opacity-50"
-                      : isSelected
-                        ? "border-cyan-400 ring-2 ring-cyan-400/50"
-                        : isClip
-                          ? "border-cyan-500/40 cursor-pointer"
-                          : "border-white/15 cursor-grab"
+                      : isMissing
+                        ? isSelected
+                          ? "border-red-400 ring-2 ring-red-400/60 bg-red-950/60 cursor-pointer"
+                          : "border-red-500/70 bg-red-950/50 cursor-pointer"
+                        : isSelected
+                          ? "border-cyan-400 ring-2 ring-cyan-400/50"
+                          : isClip
+                            ? "border-cyan-500/40 cursor-pointer"
+                            : "border-white/15 cursor-grab"
                   }`}
                 >
-                  <img
-                    src={isClip ? it.thumbUrl : it.url}
-                    className="w-full h-full object-cover"
-                    draggable={false}
-                  />
+                  {isMissing ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center p-1.5 text-center gap-1">
+                      <AlertTriangle className="w-5 h-5 text-red-400" />
+                      <span className="text-[9px] font-black uppercase text-red-300">Missing</span>
+                      <span className="text-[9px] text-red-200/80 line-clamp-2 break-all leading-tight">
+                        {it.name}
+                      </span>
+                    </div>
+                  ) : (
+                    <img
+                      src={isClip ? it.thumbUrl : it.url}
+                      className="w-full h-full object-cover"
+                      draggable={false}
+                    />
+                  )}
                   <span className="absolute top-1 left-1 text-[10px] font-black bg-black/75 px-1.5 rounded">
                     {i + 1}
                   </span>
-                  {isClip && (
+                  {isClip && !isMissing && (
                     <span
                       className="absolute top-1 left-7 bg-cyan-500/90 text-black rounded px-1 py-0.5 text-[9px] font-black inline-flex items-center gap-0.5"
                       title="Video clip - click card to adjust trim/audio"
@@ -249,7 +316,7 @@ export const EditMediaDeck: React.FC<{
                     <X className="w-3 h-3" />
                   </button>
 
-                  {isClip && (
+                  {isClip && !isMissing && (
                     <div className="absolute bottom-6 inset-x-1 flex items-center justify-between gap-1 text-[9px] font-bold">
                       <span className="bg-black/75 px-1 rounded text-cyan-200 truncate">
                         {it.continuePrev && prevSame ? "cont." : `${it.inSec.toFixed(1)}s`}
@@ -292,8 +359,74 @@ export const EditMediaDeck: React.FC<{
             {clipCount > 0 && "Click any clip card (cyan border) to set start trim, audio volume, loop, or continue."}
           </div>
 
-          {/* Inline inspector for the selected clip */}
-          {selectedClip && (
+          {/* Inline inspector for MISSING clip (recovery UI) */}
+          {selectedClip && selectedClip.missing && (
+            <div className="mt-3 rounded-xl border border-red-400/50 bg-red-950/30 p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-red-200 truncate flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                    Cut #{selectedIndex + 1}: {selectedClip.name} (missing)
+                  </div>
+                  <div className="text-[10px] text-red-200/75">
+                    This clip is no longer in your global Clip Library. Replace it with another clip or remove this cut.
+                  </div>
+                </div>
+                <button
+                  onClick={() => setSelectedClipId(null)}
+                  className="text-gray-400 hover:text-white p-1 shrink-0"
+                  title="Close"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {readyClips.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={replaceChoice || readyClips[0].id}
+                    onChange={(e) => setReplaceChoice(e.target.value)}
+                    className="flex-1 min-w-[160px] bg-black/60 border border-white/15 rounded-md p-2 text-xs font-bold focus:outline-none focus:border-cyan-400"
+                  >
+                    {readyClips.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({fmtClock(c.duration || 0)})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    onClick={() => {
+                      const targetId = replaceChoice || readyClips[0].id;
+                      const chosen = readyClips.find((c) => c.id === targetId);
+                      if (chosen) onReplaceClip(selectedClip.id, chosen);
+                    }}
+                    className="text-xs font-bold px-3 py-2 rounded-md bg-cyan-500/20 border border-cyan-400/50 text-cyan-100 hover:bg-cyan-500/30 inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Replace clip
+                  </button>
+                </div>
+              ) : (
+                <div className="text-[11px] text-amber-200">
+                  Upload a clip in Section 4 (Clip library) first, or remove this missing cut.
+                </div>
+              )}
+
+              <div className="flex justify-end">
+                <button
+                  onClick={() => {
+                    setSelectedClipId(null);
+                    onRemove(selectedIndex);
+                  }}
+                  className="text-xs font-bold px-3 py-1.5 rounded-md bg-red-500/20 border border-red-400/40 text-red-200 hover:bg-red-500/30 inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Remove cut
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Inline inspector for READY clip */}
+          {selectedClip && !selectedClip.missing && (
             <div className="mt-3 rounded-xl border border-cyan-400/40 bg-cyan-950/20 p-3.5 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">

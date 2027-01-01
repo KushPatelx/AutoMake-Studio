@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Player } from "@remotion/player";
 import {
   Clapperboard,
@@ -54,7 +54,23 @@ import { useProject } from "../useProject";
 import { ProjectBar } from "../ProjectBar";
 import { mediaIdOf } from "../projectMedia";
 
-// Project me jo save hota hai (files alag se, id ke saath; full clip persistence arrives in Slice 4.4)
+// Saved sequence item in project.json (clips store library clipId + settings only, zero MP4 duplication)
+type SavedSeqItem =
+  | { kind: "image"; imageId: string }
+  | {
+      kind: "clip";
+      clipId: string;
+      name: string;
+      durationSec: number;
+      hasAudio: boolean;
+      inSec: number;
+      muted: boolean;
+      volume: number;
+      overrun: "loop" | "hold";
+      continuePrev: boolean;
+    };
+
+// Project me jo save hota hai (images/audio media folder me, clips global library clipId se link)
 type EditSaved = {
   brandName: string;
   brandColor: string;
@@ -68,7 +84,8 @@ type EditSaved = {
   analysis: AudioAnalysis | null;
   beatMode?: "constant" | "follow";
   sections: TempoSection[];
-  imageIds: string[];
+  imageIds: string[]; // kept for backward compatibility with older v3.4 projects
+  sequence?: SavedSeqItem[]; // Slice 4.4 unified image + clip order & per-clip settings
   audioId: string | null;
 };
 
@@ -389,6 +406,31 @@ const Section: React.FC<{
   </div>
 );
 
+// Reconciles ClipSeqItems against the global library list (marks missing clips, refreshes metadata if ready).
+function reconcileItemsWithLibrary(items: SequenceItem[], clips: ClipMeta[]): SequenceItem[] {
+  const byId = new Map<string, ClipMeta>(clips.map((c) => [c.id, c]));
+  let changed = false;
+  const next = items.map((it) => {
+    if (it.kind !== "clip") return it;
+    const found = byId.get(it.clipId);
+    const isMissing = !found || found.status !== "ready";
+    if (isMissing) {
+      if (it.missing) return it;
+      changed = true;
+      return { ...it, missing: true };
+    }
+    const dur = found.duration || it.durationSec;
+    const hasAudio = found.hasAudio !== false;
+    const name = found.name || it.name;
+    if (it.missing || it.durationSec !== dur || it.hasAudio !== hasAudio || it.name !== name) {
+      changed = true;
+      return { ...it, missing: false, durationSec: dur, hasAudio, name };
+    }
+    return it;
+  });
+  return changed ? next : items;
+}
+
 export default function EditStudio({ active = true }: { active?: boolean }) {
   const serverInfo = useServerInfo();
   const clock = useRenderClock();
@@ -400,6 +442,12 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
   // Unified sequence: images (max 50) + clips (max 30) in one ordered deck
   const [items, setItems] = useState<SequenceItem[]>([]);
   const [processing, setProcessing] = useState(false);
+
+  // Live global clip library cache (for missing-clip detection + replacement picker)
+  const [libraryClips, setLibraryClips] = useState<ClipMeta[]>([]);
+  const libraryLoadedRef = useRef(false);
+  const libraryClipsRef = useRef<ClipMeta[]>([]);
+  libraryClipsRef.current = libraryClips;
 
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
@@ -415,6 +463,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
   const [sections, setSections] = useState<TempoSection[]>([]);
   const [pickId, setPickId] = useState<string | null>(null);
   const analysisToken = useRef(0);
+  const clipSyncToken = useRef(0);
 
   const [loadedComps, setLoadedComps] = useState<Record<string, React.ComponentType<any>>>({});
   const [templateErrors, setTemplateErrors] = useState<Record<string, string>>({});
@@ -452,11 +501,24 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     () => items.filter((it): it is ClipSeqItem => it.kind === "clip"),
     [items],
   );
+  const missingClipCount = useMemo(
+    () => clipItems.filter((c) => c.missing).length,
+    [clipItems],
+  );
   const clipCounts = useMemo(() => {
     const m: Record<string, number> = {};
-    for (const c of clipItems) m[c.clipId] = (m[c.clipId] || 0) + 1;
+    for (const c of clipItems) {
+      if (!c.missing) m[c.clipId] = (m[c.clipId] || 0) + 1;
+    }
     return m;
   }, [clipItems]);
+
+  const handleLibraryClipsChange = useCallback((clips: ClipMeta[]) => {
+    libraryLoadedRef.current = true;
+    libraryClipsRef.current = clips;
+    setLibraryClips(clips);
+    setItems((prev) => reconcileItemsWithLibrary(prev, clips));
+  }, []);
 
   const template = TEMPLATE_BY_ID.get(templateId) || ALL_TEMPLATES[0];
   const isClipsReadyTemplate = (t: TemplateEntry) =>
@@ -796,6 +858,9 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     if (processing) p.push("Images are still being optimized");
     if (missingTemplateErrors.length > 0) p.push(missingTemplateErrors[0]);
     else if (templatesStillLoading) p.push("Template is loading");
+    if (missingClipCount > 0) {
+      p.push(`Replace or remove ${missingClipCount} missing clip${missingClipCount > 1 ? "s" : ""}`);
+    }
     if (items.length === 0) p.push("Add at least 1 image or clip");
     if (imageItems.length > MAX_EDIT_IMAGES) p.push(`Max ${MAX_EDIT_IMAGES} images`);
     if (clipItems.length > MAX_EDIT_CLIPS) p.push(`Max ${MAX_EDIT_CLIPS} clips`);
@@ -808,6 +873,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     processing,
     missingTemplateErrors,
     templatesStillLoading,
+    missingClipCount,
     items.length,
     imageItems.length,
     clipItems.length,
@@ -938,7 +1004,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     }
     setItems((prev) => {
       const last = prev[prev.length - 1];
-      const sameAsLast = last?.kind === "clip" && last.clipId === clip.id;
+      const sameAsLast = last?.kind === "clip" && !last.missing && last.clipId === clip.id;
       const entry: ClipSeqItem = {
         kind: "clip",
         id: `clp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -953,6 +1019,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
         volume: 1,
         overrun: "loop",
         continuePrev: sameAsLast,
+        missing: false,
       };
       return [...prev, entry];
     });
@@ -965,11 +1032,38 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     );
   };
 
+  const replaceClipItem = (id: string, clip: ClipMeta) => {
+    if (locked || clip.status !== "ready") return;
+    const dur = clip.duration || 0;
+    const maxStart = dur > 0.2 ? Math.max(0, dur - 0.15) : 0;
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.kind !== "clip" || it.id !== id) return it;
+        return {
+          ...it,
+          clipId: clip.id,
+          name: clip.name,
+          proxyUrl: clipApi.proxyUrl(clip.id),
+          thumbUrl: clipApi.thumbUrl(clip.id),
+          durationSec: dur,
+          hasAudio: clip.hasAudio !== false,
+          inSec: round2(Math.min(maxStart, Math.max(0, it.inSec))),
+          missing: false,
+        };
+      }),
+    );
+  };
+
+  const removeMissingClips = () => {
+    if (locked) return;
+    setItems((prev) => prev.filter((it) => !(it.kind === "clip" && it.missing)));
+  };
+
   const duplicateClipItem = (idx: number) => {
     if (locked || clipItems.length >= MAX_EDIT_CLIPS) return;
     setItems((prev) => {
       const srcItem = prev[idx];
-      if (!srcItem || srcItem.kind !== "clip") return prev;
+      if (!srcItem || srcItem.kind !== "clip" || srcItem.missing) return prev;
       const copy: ClipSeqItem = {
         ...srcItem,
         id: `clp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1244,57 +1338,141 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
 
   const secs = ((locked && snap ? snap.durationInFrames : timeline.durationInFrames) / EDIT_FPS).toFixed(1);
 
-  // ---------------- projects (autosave - images; full clip persistence arrives in Slice 4.4)
+  // ---------------- projects (autosave: unified image + clip sequence, section templates, zero MP4 duplication)
   const proj = useProject<EditSaved>({
     mode: "edit",
-    getState: () => ({
-      data: {
-        brandName,
-        brandColor,
-        templateId,
-        bpm,
-        beatsPerCut,
-        lengthMode,
-        audioStart,
-        snapOn,
-        audioDur,
-        analysis,
-        beatMode,
-        sections,
-        imageIds: imageItems.map((i) => mediaIdOf(i.file)),
-        audioId: audioFile ? mediaIdOf(audioFile) : null,
-      },
-      media: [...imageItems.map((i) => i.file), ...(audioFile ? [audioFile] : [])],
-    }),
+    getState: () => {
+      const sequence: SavedSeqItem[] = items.map((it) =>
+        it.kind === "image"
+          ? { kind: "image", imageId: mediaIdOf(it.file) }
+          : {
+              kind: "clip",
+              clipId: it.clipId,
+              name: it.name,
+              durationSec: it.durationSec,
+              hasAudio: it.hasAudio,
+              inSec: it.inSec,
+              muted: it.muted,
+              volume: it.volume,
+              overrun: it.overrun,
+              continuePrev: it.continuePrev,
+            },
+      );
+      return {
+        data: {
+          brandName,
+          brandColor,
+          templateId,
+          bpm,
+          beatsPerCut,
+          lengthMode,
+          audioStart,
+          snapOn,
+          audioDur,
+          analysis,
+          beatMode,
+          sections,
+          imageIds: imageItems.map((i) => mediaIdOf(i.file)),
+          sequence,
+          audioId: audioFile ? mediaIdOf(audioFile) : null,
+        },
+        media: [...imageItems.map((i) => i.file), ...(audioFile ? [audioFile] : [])],
+      };
+    },
     applyState: (d, files) => {
       itemsRef.current.forEach((it) => {
         if (it.kind === "image") URL.revokeObjectURL(it.url);
       });
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
       analysisToken.current += 1;
-      const pics: ImageSeqItem[] = (d.imageIds || [])
-        .map((id) => files.get(id))
-        .filter((f): f is File => !!f)
-        .map((f) => ({
-          kind: "image",
-          id: `img-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-          file: f,
-          url: URL.createObjectURL(f),
-        }));
-      setItems(pics);
+      clipSyncToken.current += 1;
+      const syncToken = clipSyncToken.current;
+
+      let restored: SequenceItem[] = [];
+      if (Array.isArray(d.sequence)) {
+        for (const entry of d.sequence) {
+          if (entry?.kind === "image") {
+            const f = files.get(entry.imageId);
+            if (!f) continue;
+            restored.push({
+              kind: "image",
+              id: `img-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+              file: f,
+              url: URL.createObjectURL(f),
+            });
+          } else if (entry?.kind === "clip" && typeof entry.clipId === "string") {
+            restored.push({
+              kind: "clip",
+              id: `clp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              clipId: entry.clipId,
+              name: entry.name || entry.clipId,
+              proxyUrl: clipApi.proxyUrl(entry.clipId),
+              thumbUrl: clipApi.thumbUrl(entry.clipId),
+              durationSec: Number(entry.durationSec) || 0,
+              hasAudio: entry.hasAudio !== false,
+              inSec: Math.max(0, Number(entry.inSec) || 0),
+              muted: entry.muted !== false,
+              volume: Math.min(1, Math.max(0, Number(entry.volume ?? 1))),
+              overrun: entry.overrun === "hold" ? "hold" : "loop",
+              continuePrev: Boolean(entry.continuePrev),
+              missing: false,
+            });
+          }
+        }
+      } else {
+        // Backward compatibility: older v3.4 projects only saved imageIds[]
+        restored = (d.imageIds || [])
+          .map((id) => files.get(id))
+          .filter((f): f is File => !!f)
+          .map((f) => ({
+            kind: "image",
+            id: `img-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+            file: f,
+            url: URL.createObjectURL(f),
+          }));
+      }
+
+      if (libraryLoadedRef.current) {
+        restored = reconcileItemsWithLibrary(restored, libraryClipsRef.current);
+      }
+      setItems(restored);
+
+      // Verify restored clip references against latest server clip library
+      if (restored.some((it) => it.kind === "clip")) {
+        void clipApi
+          .list()
+          .then((latest) => {
+            if (syncToken !== clipSyncToken.current) return;
+            libraryLoadedRef.current = true;
+            libraryClipsRef.current = latest;
+            setLibraryClips(latest);
+            setItems((prev) => reconcileItemsWithLibrary(prev, latest));
+          })
+          .catch(() => {
+            /* server offline: keep items as-is */
+          });
+      }
+
       const af = d.audioId ? files.get(d.audioId) ?? null : null;
       setAudioFile(af);
       setAudioUrl(af ? URL.createObjectURL(af) : null);
       setAudioDur(d.audioDur || 0);
       setAnalysis(d.analysis ?? null);
-      setSections(Array.isArray(d.sections) ? d.sections.slice(0, MAX_SECTIONS) : []);
+      setSections(
+        Array.isArray(d.sections)
+          ? d.sections.slice(0, MAX_SECTIONS).map((s) => ({
+              ...s,
+              templateId: s.templateId && TEMPLATE_BY_ID.has(s.templateId) ? s.templateId : undefined,
+            }))
+          : [],
+      );
       setBeatMode(d.beatMode === "follow" && (d.analysis?.beats?.length ?? 0) > 1 ? "follow" : "constant");
       setPickId(null);
       setAnalyzeNote("");
       setAnalyzing(false);
       setBrandName(d.brandName || "AUTOMAKE");
       setBrandColor(d.brandColor || "#8b5cf6");
-      if (ALL_TEMPLATES.some((t) => t.id === d.templateId)) setTemplateId(d.templateId);
+      setTemplateId(TEMPLATE_BY_ID.has(d.templateId) ? d.templateId : editTemplates[0].id);
       setBpm(d.bpm || 128);
       setBpmText(String(d.bpm || 128));
       setBeatsPerCut(d.beatsPerCut || 2);
@@ -1311,6 +1489,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
       });
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
       analysisToken.current += 1;
+      clipSyncToken.current += 1;
       setItems([]);
       setAudioFile(null);
       setAudioUrl(null);
@@ -1496,6 +1675,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
             items={items}
             imageCount={imageItems.length}
             clipCount={clipItems.length}
+            availableClips={libraryClips}
             processing={processing}
             locked={locked}
             onAddImages={addImages}
@@ -1503,6 +1683,8 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
             onMove={moveItem}
             onUpdateClip={updateClipItem}
             onDuplicateClip={duplicateClipItem}
+            onReplaceClip={replaceClipItem}
+            onRemoveMissingClips={removeMissingClips}
           />
         </Section>
 
@@ -2055,6 +2237,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
             active={active}
             disabled={locked}
             onAddToEdit={addClipToEdit}
+            onClipsChange={handleLibraryClipsChange}
             clipCounts={clipCounts}
             totalClipsInEdit={clipItems.length}
             maxClipsInEdit={MAX_EDIT_CLIPS}
@@ -2113,8 +2296,9 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
             <ImageIcon className="w-3.5 h-3.5" /> {imageItems.length} images
           </span>
           {clipItems.length > 0 && (
-            <span className="inline-flex items-center gap-1 text-cyan-300">
+            <span className={`inline-flex items-center gap-1 ${missingClipCount > 0 ? "text-red-300" : "text-cyan-300"}`}>
               <Film className="w-3.5 h-3.5" /> {clipItems.length} clips
+              {missingClipCount > 0 ? ` (${missingClipCount} missing)` : ""}
             </span>
           )}
           {isMultiTemplate && (
