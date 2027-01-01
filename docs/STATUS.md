@@ -2,27 +2,25 @@
 
 ## Git
 - `main`: `bdaa1c9` (tag `v3.4.1-stable`) - stable v3.4 app + all 53 custom edit templates.
-- `feature/video-clips`: Slice 3.5 (`555f29c`) -> 26 custom templates (`16afca0`, tag `v3.5-clips-base`) -> 4.1a -> 4.1b.
+- `feature/video-clips`: Slice 3.5 (`555f29c`) -> 26 custom templates (`16afca0`, tag `v3.5-clips-base`) -> 4.1a (`aa9e4b9`) -> 4.1b -> 4.2.
 
 ## Completed Slices
 - v3.1-v3.4: Tempo sections, DP beat tracking, song player, drop detection, autosave projects.
 - 3.5: Clips foundation (ffmpeg detect, upload, proxy, thumbnails, ClipLibrary in Section 4).
 - 4.1a: Core `<MediaLayer>` (`OffthreadVideo`, `Loop`, `still`), 50/30 limits, 4 built-in templates + Edit Master Prompt upgraded, `docs/` added.
+- 4.1b: Unified Media Deck UI (`EditMediaDeck.tsx`), ClipLibrary "+ Add to Edit", per-clip Trim/Mute/Volume/Loop/Continue controls, Template Clips-Ready badges, 50-image cap.
 
 ## In Progress / Delivered
-- **4.1b (Delivered, pending local verify + commit):**
-  - `src/app/EditMediaDeck.tsx`: Unified drag-and-drop sequence of Images (max 50) + Clips (max 30), inline clip inspector (Trim start, Mute/Unmute + Volume slider, Loop vs Hold, Continue-from-previous cut, + Next cut duplicate).
-  - `src/app/ClipLibrary.tsx`: "+ Add to Edit" button per ready clip + usage count badge.
-  - `src/app/pages/EditStudio.tsx`: Unified sequence integration, Lock & Preview with clips, Template "Clips Ready" / "Images Only" badges, clean 4.2 render guard when clips are present.
-  - `server/server.mjs`: Image upload cap 30 -> 50, `GET /api/edit-templates/meta`, static validator warnings on custom template inject.
+- **4.2 (Delivered, pending local verify + commit):**
+  - `server/server.mjs`: `/api/render-edit` accepts unified `media[]` (images 0..50 + clips 0..30, supports clip-only and mixed edits), zero-copy proxy streaming from `/api/clips/:id/proxy`, preserves per-cut `clipInSec`, auto concurrency drop (2 threads for clips, 1 if free RAM < 900 MB, env `CLIP_RENDER_CONCURRENCY`), `freeMemMB` + `clipConcurrency` in `/api/info`.
+  - `src/app/renderTime.ts`: Separate render-history ETA bucket for `hasClips` edits.
+  - `src/app/pages/EditStudio.tsx`: Full clip render enabled (Draft + Final), interleaved image/clip payload mapping, low-RAM info banner when locked with clips, concurrency shown in render summary.
 
 ## Next
-- **4.2:** Clip render engine (`/api/render-edit` accepts `media[]`, zero-copy proxy serving, low concurrency = 2, RAM guard, separate clip ETA bucket).
-- **4.3:** Tempo section-wise template intermixing (`Edit-Multi` wrapper with shared audio).
-- **4.4:** Projects autosave with clips + missing-clip recovery.
+- **4.3:** Tempo section-wise template intermixing (`Edit-Multi` wrapper with shared top-level audio, zero changes needed to existing 53 templates).
+- **4.4:** Projects autosave with clips + missing-clip recovery + section templates persistence.
 - **4.5:** Full behavioural stress test & PR merge to `main` (`v4.0-stable`).
 
 ## Known Gaps
-- Clip rendering arrives in 4.2 (preview works now; image-only edits render normally up to 50 images).
-- Clips in Edit Sequence are not saved to `project.json` yet (arrives in 4.4).
+- Clips in Edit Sequence are not persisted in `project.json` yet (arrives in 4.4).
 - HDR clips may look flat (tone-mapping parked).

@@ -73,6 +73,17 @@ type CustomTemplateMeta = {
   hasMathRandom: boolean;
 };
 
+type RenderMediaPayload =
+  | { kind: "image"; uploadIndex: number }
+  | {
+      kind: "clip";
+      clipId: string;
+      inSec: number;
+      muted: boolean;
+      volume: number;
+      overrun: "loop" | "hold";
+    };
+
 // Lock ke time ka frozen snapshot: preview aur render dono isi se chalte hain,
 // isliye beech me koi bhi live badlav Player tak nahi pahunchta.
 type Snap = {
@@ -81,6 +92,7 @@ type Snap = {
   compId: string;
   component: React.ComponentType<any>;
   files: File[];
+  renderMedia: RenderMediaPayload[];
   hasClips: boolean;
   clipsReadyTemplate: boolean;
   media: EditMediaItem[];
@@ -402,6 +414,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
 
   const [locked, setLocked] = useState(false);
   const [snap, setSnap] = useState<Snap | null>(null);
+  const [ramInfo, setRamInfo] = useState<{ freeMemMB: number; clipConcurrency: number } | null>(null);
 
   const [rendering, setRendering] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -450,6 +463,29 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
       alive = false;
     };
   }, []);
+
+  // Check free RAM + clip concurrency whenever locked with clips
+  useEffect(() => {
+    if (!locked || !snap?.hasClips) {
+      setRamInfo(null);
+      return;
+    }
+    let alive = true;
+    fetch(`${API}/api/info`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (alive && d && typeof d.freeMemMB === "number") {
+          setRamInfo({
+            freeMemMB: d.freeMemMB,
+            clipConcurrency: typeof d.clipConcurrency === "number" ? d.clipConcurrency : 2,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [locked, snap?.key, snap?.hasClips]);
 
   // custom template ko lazy load karo
   useEffect(() => {
@@ -676,12 +712,30 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
   const handleLock = () => {
     if (problems.length > 0 || rendering || !templateComp) return;
     const brand = { name: brandName.trim() || "AUTOMAKE", color: brandColor };
+    const files: File[] = [];
+    const renderMedia: RenderMediaPayload[] = items.map((it) => {
+      if (it.kind === "image") {
+        const uploadIndex = files.length;
+        files.push(it.file);
+        return { kind: "image", uploadIndex };
+      }
+      return {
+        kind: "clip",
+        clipId: it.clipId,
+        inSec: it.inSec,
+        muted: it.muted,
+        volume: it.volume,
+        overrun: it.overrun,
+      };
+    });
+
     setSnap({
       key: Date.now(),
       templateId: template.id,
       compId: template.compId,
       component: templateComp,
-      files: imageItems.map((i) => i.file),
+      files,
+      renderMedia,
       hasClips: clipItems.length > 0,
       clipsReadyTemplate: isClipsReadyTemplate(template),
       media: resolvedSequence.media,
@@ -956,9 +1010,9 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     }
   };
 
-  // ---------------- render
+  // ---------------- render (images + clips)
   const handleRender = async () => {
-    if (!locked || !snap || rendering || snap.hasClips) return;
+    if (!locked || !snap || rendering) return;
     setRendering(true);
     setProgress(0);
     setStatus("uploading");
@@ -973,6 +1027,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
       "data",
       JSON.stringify({
         compositionId: snap.compId,
+        media: snap.renderMedia,
         bpm: snap.bpm,
         beatFrames: snap.beatFrames,
         segments: snap.segments,
@@ -1004,6 +1059,8 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
           renderSec?: number;
           bundleCached?: boolean;
           draft?: boolean;
+          hasClips?: boolean;
+          concurrency?: number;
         };
         setProgress(d.progress);
         setStatus(d.status);
@@ -1015,6 +1072,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
             template: snap.compId,
             frames: snap.durationInFrames,
             draft,
+            hasClips: snap.hasClips,
             renderSec: d.renderSec || 0,
             bundleSec: d.bundleSec || 0,
             bundleCached: !!d.bundleCached,
@@ -1024,6 +1082,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
           const parts: string[] = [];
           if (d.renderSec) parts.push(`rendering ${fmtDuration(d.renderSec)}`);
           if (d.bundleSec && !d.bundleCached) parts.push(`setup ${fmtDuration(d.bundleSec)}`);
+          if (d.hasClips && d.concurrency) parts.push(`clips mode, ${d.concurrency} threads`);
           setRenderInfo(
             `Total time: ${fmtDuration(total)}` +
               (parts.length ? ` (${parts.join(", ")})` : "") +
@@ -1146,15 +1205,16 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     },
   });
 
-  // Render se pehle ka estimate (sirf tumhare pichle renders se; record nahi to null)
+  // Render se pehle ka estimate (clips aur image-only ke alag buckets)
   const estimate = useMemo(
     () =>
-      locked && snap && !snap.hasClips
+      locked && snap
         ? estimateRender({
             mode: "edit",
             template: snap.compId,
             frames: snap.durationInFrames,
             draft,
+            hasClips: snap.hasClips,
             bundleWarm: serverInfo.bundleWarm,
           })
         : null,
@@ -1895,8 +1955,19 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
             <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200 flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
-                This template is marked <b>Images Only</b>, so clips show as static thumbnails. Switch to a{" "}
+                This template is marked <b>Images Only</b>, so clips render as static thumbnails. Switch to a{" "}
                 <b>Clips Ready</b> template for full video motion.
+              </span>
+            </div>
+          )}
+
+          {locked && snap && snap.hasClips && ramInfo && ramInfo.freeMemMB < 1800 && (
+            <div className="rounded-xl border border-cyan-400/35 bg-cyan-500/10 p-2.5 text-[11px] text-cyan-100 flex items-start gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-cyan-300" />
+              <span>
+                Low free RAM ({ramInfo.freeMemMB} MB). Clip render will safely use{" "}
+                <b>{ramInfo.clipConcurrency} thread{ramInfo.clipConcurrency > 1 ? "s" : ""}</b> to avoid crashes.
+                Try Draft mode first to test quickly.
               </span>
             </div>
           )}
@@ -1957,48 +2028,31 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
             </>
           ) : (
             <>
-              {snap?.hasClips ? (
-                <div className="rounded-xl border border-cyan-400/35 bg-cyan-500/10 p-3 text-xs text-cyan-100">
-                  <b>Clip rendering arrives in Slice 4.2.</b> Live preview with clips works right now; unlock and
-                  remove clips if you want to render an image-only edit today.
-                </div>
-              ) : (
-                <>
-                  <label className="flex items-center gap-2 text-xs text-gray-400 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={draft}
-                      onChange={(e) => setDraft(e.target.checked)}
-                      className="accent-[#8b5cf6]"
-                    />
-                    Draft mode (much faster, half size, for testing)
-                    <InfoTip title="Draft mode">
-                      Renders at half size (540x960) with quick compression, so it finishes much faster. Use it to test
-                      your edit. For the video you upload, turn it off and render the full quality version.
-                    </InfoTip>
-                  </label>
-                  <div className="text-[11px] text-gray-500">
-                    {estimate
-                      ? `Estimated time: about ${fmtDuration(estimate.totalSec)} (${estimate.label})`
-                      : "Estimated time: appears after your first render"}
-                  </div>
-                </>
-              )}
+              <label className="flex items-center gap-2 text-xs text-gray-400 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={draft}
+                  onChange={(e) => setDraft(e.target.checked)}
+                  className="accent-[#8b5cf6]"
+                />
+                Draft mode (much faster, half size, for testing)
+                <InfoTip title="Draft mode">
+                  Renders at half size (540x960) with quick compression, so it finishes much faster. Use it to test
+                  your edit. For the video you upload, turn it off and render the full quality version.
+                </InfoTip>
+              </label>
+              <div className="text-[11px] text-gray-500">
+                {estimate
+                  ? `Estimated time: about ${fmtDuration(estimate.totalSec)} (${estimate.label})`
+                  : snap?.hasClips
+                    ? "Estimated time: appears after your first clip render"
+                    : "Estimated time: appears after your first render"}
+              </div>
               <button
                 onClick={handleRender}
-                disabled={Boolean(snap?.hasClips)}
-                className={`w-full flex items-center justify-center gap-2 py-4 rounded-xl font-black transition ${
-                  snap?.hasClips
-                    ? "bg-gray-800 text-gray-500 cursor-not-allowed"
-                    : "bg-gradient-to-r from-[#8b5cf6] to-[#ec4899] hover:opacity-90"
-                }`}
+                className="w-full flex items-center justify-center gap-2 py-4 rounded-xl font-black bg-gradient-to-r from-[#8b5cf6] to-[#ec4899] hover:opacity-90 transition"
               >
-                <Clapperboard className="w-5 h-5" />
-                {snap?.hasClips
-                  ? "CLIP RENDER COMING IN 4.2"
-                  : draft
-                    ? "RENDER DRAFT (FAST)"
-                    : "RENDER FINAL VIDEO"}
+                <Clapperboard className="w-5 h-5" /> {draft ? "RENDER DRAFT (FAST)" : "RENDER FINAL VIDEO"}
               </button>
               <button
                 onClick={handleUnlock}

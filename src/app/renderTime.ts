@@ -12,6 +12,7 @@ export type RenderRecord = {
   template: string;
   frames: number;
   draft: boolean;
+  hasClips?: boolean; // clips wale renders ka alag ETA bucket
   renderSec: number; // sirf frames render hone ka time (server)
   bundleSec: number; // setup (bundle) ka time (server)
   bundleCached: boolean;
@@ -32,7 +33,7 @@ const loadHistory = (): RenderRecord[] => {
 
 export const recordRender = (r: RenderRecord) => {
   try {
-    localStorage.setItem(KEY, JSON.stringify([...loadHistory(), r].slice(-40)));
+    localStorage.setItem(KEY, JSON.stringify([...loadHistory(), r].slice(-60)));
   } catch {
     /* storage full ya blocked: koi baat nahi */
   }
@@ -46,10 +47,17 @@ export function estimateRender(q: {
   template: string;
   frames: number;
   draft: boolean;
+  hasClips?: boolean;
   bundleWarm: boolean | null;
 }): Estimate | null {
+  const wantClips = Boolean(q.hasClips);
   const all = loadHistory().filter(
-    (r) => r.mode === q.mode && r.draft === q.draft && r.frames > 0 && r.renderSec > 0,
+    (r) =>
+      r.mode === q.mode &&
+      r.draft === q.draft &&
+      Boolean(r.hasClips) === wantClips &&
+      r.frames > 0 &&
+      r.renderSec > 0,
   );
   let pool = all.filter((r) => r.template === q.template).slice(-5);
   let rough = false;
@@ -71,7 +79,8 @@ export function estimateRender(q: {
       setup = ", includes first-time setup";
     }
   }
-  const label = `based on your last ${pool.length} render${pool.length > 1 ? "s" : ""}${
+  const clipTag = wantClips ? " clip" : "";
+  const label = `based on your last ${pool.length}${clipTag} render${pool.length > 1 ? "s" : ""}${
     rough ? " of other templates, rough" : ""
   }${setup}`;
   return { totalSec: total, label };

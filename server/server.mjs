@@ -9,6 +9,8 @@ import { bundle } from "@remotion/bundler";
 import { selectComposition, renderMedia } from "@remotion/renderer";
 import { findFfmpeg, probeVideo, makeProxy, makeThumb } from "./clips.mjs";
 
+const PORT = 4000;
+
 // Project root hamesha server file se nikalo (terminal kisi bhi folder se khula ho)
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SERVER_FILE = fileURLToPath(import.meta.url);
@@ -117,6 +119,20 @@ const clearDir = (dir) => {
   }
 };
 
+// ---------------------------------------------------------------- clips helpers (declared before render routes)
+const CID_RE = /^c_[a-z0-9]{6,40}$/;
+const CLIP_EXT = new Set([".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".mpg", ".mpeg", ".3gp"]);
+const MAX_CLIP_SEC = 600;
+const clipPath = (id) => path.join(CLIPS_DIR, id);
+const clipMetaFile = (id) => path.join(clipPath(id), "meta.json");
+const readClip = (id) => JSON.parse(fs.readFileSync(clipMetaFile(id), "utf8"));
+const writeJsonAtomic = (file, obj) => {
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(obj));
+  fs.renameSync(tmp, file);
+};
+const writeClip = (id, meta) => writeJsonAtomic(clipMetaFile(id), meta);
+
 // ---------------------------------------------------------------- render engine (fact + edit dono yahi use karte hain)
 const jobs = new Map();
 let busy = false;
@@ -204,20 +220,39 @@ process.on("exit", cleanupBundle);
 process.on("SIGINT", () => process.exit(0));
 process.on("SIGTERM", () => process.exit(0));
 
-// ---- speed: concurrency (RENDER_CONCURRENCY env se override kar sakte ho) ----
+// ---- speed & RAM safety: concurrency ----
+// Normal renders use ~75% of cores; clip renders drop to 2 (or 1 if free RAM < 900 MB) to prevent OOM.
 const CORES = os.cpus().length;
 const CONCURRENCY =
   Number(process.env.RENDER_CONCURRENCY) || Math.max(1, Math.floor(CORES * 0.75));
+const CLIP_CONCURRENCY_DEFAULT = Math.max(
+  1,
+  Math.min(CONCURRENCY, Number(process.env.CLIP_RENDER_CONCURRENCY) || 2),
+);
 
-async function runRender({ jobId, compositionId, inputProps, outputName, draft = false }) {
+function pickRenderConcurrency(hasClips) {
+  const freeMemMB = Math.round(os.freemem() / (1024 * 1024));
+  if (!hasClips) return { concurrency: CONCURRENCY, freeMemMB };
+  if (process.env.CLIP_RENDER_CONCURRENCY) {
+    return { concurrency: CLIP_CONCURRENCY_DEFAULT, freeMemMB };
+  }
+  const safe = freeMemMB < 900 ? 1 : CLIP_CONCURRENCY_DEFAULT;
+  return { concurrency: safe, freeMemMB };
+}
+
+async function runRender({ jobId, compositionId, inputProps, outputName, draft = false, hasClips = false }) {
   let bundle_ = null;
   const t0 = Date.now();
+  const { concurrency: usedConcurrency, freeMemMB } = pickRenderConcurrency(hasClips);
+  console.log(
+    `[render] job=${jobId} comp=${compositionId} hasClips=${hasClips} draft=${draft} concurrency=${usedConcurrency} freeRAM=${freeMemMB}MB`,
+  );
   try {
-    jobs.set(jobId, { progress: 10, status: "bundling" });
+    jobs.set(jobId, { progress: 10, status: "bundling", concurrency: usedConcurrency, hasClips });
     bundle_ = await getBundle();
     const bundleSec = Math.round((Date.now() - t0) / 100) / 10;
 
-    jobs.set(jobId, { progress: 20, status: "extracting" });
+    jobs.set(jobId, { progress: 20, status: "extracting", concurrency: usedConcurrency, hasClips });
     const composition = await selectComposition({
       serveUrl: bundle_.dir,
       id: compositionId,
@@ -232,7 +267,7 @@ async function runRender({ jobId, compositionId, inputProps, outputName, draft =
       codec: "h264",
       outputLocation: path.join(RENDER_DIR, outName),
       inputProps,
-      concurrency: CONCURRENCY,
+      concurrency: usedConcurrency,
       ...(draft
         ? { scale: 0.5, crf: 30, x264Preset: "ultrafast" }
         : { x264Preset: "veryfast" }),
@@ -240,6 +275,8 @@ async function runRender({ jobId, compositionId, inputProps, outputName, draft =
         jobs.set(jobId, {
           progress: 20 + Math.floor(progress * 79),
           status: "rendering",
+          concurrency: usedConcurrency,
+          hasClips,
         });
       },
     });
@@ -253,6 +290,8 @@ async function runRender({ jobId, compositionId, inputProps, outputName, draft =
       renderSec: Math.round((Date.now() - renderStart) / 100) / 10,
       bundleCached: bundle_.cached,
       draft,
+      hasClips,
+      concurrency: usedConcurrency,
     });
   } catch (err) {
     console.error(err);
@@ -435,8 +474,11 @@ app.post(
   },
 );
 
-// ---------------------------------------------------------------- EDIT MODE upload + render
+// ---------------------------------------------------------------- EDIT MODE upload + render (images + clips)
 const MAX_EDIT_IMAGES = 50;
+const MAX_EDIT_CLIPS = 30;
+const MAX_EDIT_MEDIA = MAX_EDIT_IMAGES + MAX_EDIT_CLIPS;
+
 const editStorage = multer.diskStorage({
   destination: (req, file, cb) => {
     if (!req._cleared) {
@@ -474,21 +516,99 @@ app.post(
       if (!/^Edit(Custom)?-[A-Za-z0-9_]+$/.test(String(body.compositionId))) {
         throw new Error("Invalid edit template");
       }
-      if (imageFiles.length < 1 || imageFiles.length > MAX_EDIT_IMAGES) {
-        throw new Error(`1 se ${MAX_EDIT_IMAGES} images chahiye`);
+
+      // Build unified media[] (4.2+ sends body.media; older clients send images only)
+      const resolvedMedia = [];
+      let imgCount = 0;
+      let clipCount = 0;
+
+      if (Array.isArray(body.media) && body.media.length > 0) {
+        if (body.media.length > MAX_EDIT_MEDIA) {
+          throw new Error(`Max ${MAX_EDIT_MEDIA} media items allowed`);
+        }
+        for (const m of body.media) {
+          if (m?.kind === "image") {
+            const idx = Math.floor(Number(m.uploadIndex));
+            const file = Number.isInteger(idx) ? imageFiles[idx] : undefined;
+            if (!file) throw new Error("Uploaded image index mismatch");
+            imgCount += 1;
+            if (imgCount > MAX_EDIT_IMAGES) throw new Error(`Max ${MAX_EDIT_IMAGES} images allowed`);
+            resolvedMedia.push({ kind: "image", src: `assets/edit/images/${file.filename}` });
+          } else if (m?.kind === "clip") {
+            const clipId = String(m.clipId || "");
+            if (!CID_RE.test(clipId)) throw new Error("Invalid clip id");
+            const proxyFile = path.join(clipPath(clipId), "proxy.mp4");
+            if (!fs.existsSync(proxyFile)) {
+              throw new Error(`Clip "${clipId}" library me nahi mili (shayad delete ho gayi). Unlock karke hatao.`);
+            }
+            let clipMeta = null;
+            try {
+              clipMeta = readClip(clipId);
+            } catch {
+              throw new Error(`Clip "${clipId}" metadata unreadable`);
+            }
+            if (clipMeta?.status !== "ready") {
+              throw new Error(`Clip "${clipMeta?.name || clipId}" abhi ready nahi hai`);
+            }
+            clipCount += 1;
+            if (clipCount > MAX_EDIT_CLIPS) throw new Error(`Max ${MAX_EDIT_CLIPS} clips allowed`);
+            const durSec = Number(clipMeta.duration) || 0;
+            const rawIn = Number(m.inSec) || 0;
+            const inSec = durSec > 0.2 ? Math.min(Math.max(0, rawIn), Math.max(0, durSec - 0.15)) : Math.max(0, rawIn);
+            resolvedMedia.push({
+              kind: "clip",
+              clipId,
+              src: `http://localhost:${PORT}/api/clips/${clipId}/proxy`,
+              thumb: `http://localhost:${PORT}/api/clips/${clipId}/thumb`,
+              durationSec: durSec,
+              inSec: Math.round(inSec * 100) / 100,
+              muted: m.muted !== false,
+              volume: Math.min(1, Math.max(0, Number(m.volume ?? 1))),
+              overrun: m.overrun === "hold" ? "hold" : "loop",
+            });
+          } else {
+            throw new Error("Unknown media item kind");
+          }
+        }
+      } else {
+        if (imageFiles.length < 1 || imageFiles.length > MAX_EDIT_IMAGES) {
+          throw new Error(`1 se ${MAX_EDIT_IMAGES} images chahiye`);
+        }
+        imgCount = imageFiles.length;
+        for (const f of imageFiles) {
+          resolvedMedia.push({ kind: "image", src: `assets/edit/images/${f.filename}` });
+        }
       }
 
+      if (resolvedMedia.length < 1) {
+        throw new Error("Kam se kam 1 image ya clip chahiye");
+      }
+
+      const maxIdx = resolvedMedia.length - 1;
       const segments = (Array.isArray(body.segments) ? body.segments : [])
         .slice(0, 400)
-        .map((s) => ({
-          imageIndex: Math.min(imageFiles.length - 1, Math.max(0, Math.floor(Number(s.imageIndex) || 0))),
-          start: Math.max(0, Math.floor(Number(s.start) || 0)),
-          duration: Math.max(1, Math.floor(Number(s.duration) || 1)),
-        }));
+        .map((s) => {
+          const rawIdx = s.mediaIndex !== undefined ? s.mediaIndex : s.imageIndex;
+          const idx = Math.min(maxIdx, Math.max(0, Math.floor(Number(rawIdx) || 0)));
+          const seg = {
+            imageIndex: idx,
+            mediaIndex: idx,
+            start: Math.max(0, Math.floor(Number(s.start) || 0)),
+            duration: Math.max(1, Math.floor(Number(s.duration) || 1)),
+          };
+          if (s.clipInSec !== undefined && Number.isFinite(Number(s.clipInSec))) {
+            seg.clipInSec = Math.max(0, Math.round(Number(s.clipInSec) * 100) / 100);
+          }
+          return seg;
+        });
       if (segments.length === 0) throw new Error("Timeline khali hai");
 
+      // Legacy images[] carries image paths and clip thumb URLs so older <Img> templates never crash
+      const legacyImages = resolvedMedia.map((m) => (m.kind === "clip" ? m.thumb : m.src));
+
       const inputProps = {
-        images: imageFiles.map((f) => `assets/edit/images/${f.filename}`),
+        images: legacyImages,
+        media: resolvedMedia,
         segments,
         audio: files.audio?.[0] ? `assets/edit/audio/${files.audio[0].filename}` : "none",
         audioStartSec: Math.min(3600, Math.max(0, Number(body.audioStartSec) || 0)),
@@ -504,15 +624,17 @@ app.post(
         durationInFrames: Math.min(1800, Math.max(30, Math.floor(Number(body.durationInFrames) || 300))),
       };
 
+      const hasClips = clipCount > 0;
       const jobId = Date.now().toString();
       busy = true;
-      jobs.set(jobId, { progress: 0, status: "bundling" });
+      jobs.set(jobId, { progress: 0, status: "bundling", hasClips });
       res.json({ jobId });
       runRender({
         jobId,
         compositionId: body.compositionId,
         outputName: "edit_render.mp4",
         draft: Boolean(body.draft),
+        hasClips,
         inputProps,
       });
     } catch (err) {
@@ -618,11 +740,6 @@ const MODES = ["fact", "edit", "flex"];
 const projectPath = (id) => path.join(PROJECT_DIR, id);
 const projectFile = (id) => path.join(projectPath(id), "project.json");
 
-const writeJsonAtomic = (file, obj) => {
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(obj));
-  fs.renameSync(tmp, file);
-};
 const readProject = (id) => JSON.parse(fs.readFileSync(projectFile(id), "utf8"));
 const cleanProjectName = (n, fallback) =>
   String(n ?? "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 80) || fallback;
@@ -763,13 +880,6 @@ console.log(
     : `ffmpeg OK: ${ffmpegInfo.source}`,
 );
 
-const CID_RE = /^c_[a-z0-9]{6,40}$/;
-const CLIP_EXT = new Set([".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".mpg", ".mpeg", ".3gp"]);
-const MAX_CLIP_SEC = 600;
-const clipPath = (id) => path.join(CLIPS_DIR, id);
-const clipMetaFile = (id) => path.join(clipPath(id), "meta.json");
-const readClip = (id) => JSON.parse(fs.readFileSync(clipMetaFile(id), "utf8"));
-const writeClip = (id, meta) => writeJsonAtomic(clipMetaFile(id), meta);
 const liveProgress = new Map(); // id -> 0..1 (disk pe baar baar nahi likhte)
 const clipQueue = [];
 let clipWorking = false;
@@ -952,7 +1062,7 @@ app.delete("/api/clips/:id", (req, res) => {
 });
 
 // ---------------------------------------------------------------- info + download
-// UI is route se pata lagata hai ki server purane code pe to nahi chal raha, aur bundle cache garam hai ya nahi
+// UI is route se pata lagata hai ki server purane code pe to nahi chal raha, bundle cache aur free RAM kitni hai
 app.get("/api/info", (req, res) => {
   let stale = false;
   try {
@@ -966,7 +1076,9 @@ app.get("/api/info", (req, res) => {
         fs.existsSync(path.join(bundleCache.dir, "public")),
     );
   } catch {}
-  res.json({ stale, bundleWarm, startedAt: STARTED_AT, busy });
+  const freeMemMB = Math.round(os.freemem() / (1024 * 1024));
+  const clipConcurrency = pickRenderConcurrency(true).concurrency;
+  res.json({ stale, bundleWarm, startedAt: STARTED_AT, busy, freeMemMB, clipConcurrency });
 });
 
 // Direct download: Content-Disposition: attachment ki wajah se file seedha Downloads me jati hai
@@ -1001,6 +1113,8 @@ app.get("/api/progress", (req, res) => {
   req.on("close", () => clearInterval(interval));
 });
 
-app.listen(4000, () =>
-  console.log(`Backend Engine LIVE on Port 4000 (render concurrency: ${CONCURRENCY} of ${CORES} cores)`),
+app.listen(PORT, () =>
+  console.log(
+    `Backend Engine LIVE on Port ${PORT} (concurrency: ${CONCURRENCY} normal / ${CLIP_CONCURRENCY_DEFAULT} clips, ${CORES} cores)`,
+  ),
 );
