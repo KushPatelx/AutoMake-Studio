@@ -44,6 +44,7 @@ export type EditSegment = {
   start: number; // frame jahan ye cut shuru hota hai
   duration: number; // frames
   clipInSec?: number; // optional per-cut trim start override (for Continue mode)
+  templateCompId?: string; // optional per-cut composition id (Slice 4.3 template intermixing)
 };
 
 export type EditProps = {
@@ -52,11 +53,20 @@ export type EditProps = {
   segments?: EditSegment[];
   audio?: string; // "none" ya path / blob url
   audioStartSec?: number; // gaane me kahan se shuru karna hai
-  muteAudio?: boolean; // internal flag (used when an outer wrapper owns the shared audio track)
+  muteAudio?: boolean; // internal flag (used when MultiTemplateVideo owns the shared audio track)
+  activeFrom?: number; // internal: multi-template run start frame (scopes bg without shifting frames)
+  activeDuration?: number; // internal: multi-template run duration in frames
+  cutIndexOffset?: number; // internal: global cut index offset for continuous CUT numbering
+  globalTotalCuts?: number; // internal: total cuts across the entire edit
   bpm?: number; // base tempo (purane templates iska use karte hain)
   beatFrames?: number[]; // har beat ka frame number (tempo sections ke saath bhi sahi). Naye templates iska use karein.
   brand?: BrandConfig;
   durationInFrames?: number; // sirf Root ke calculateMetadata ke liye
+};
+
+export type MultiTemplateEditProps = EditProps & {
+  defaultTemplate?: string;
+  templateMap?: Record<string, React.ComponentType<EditProps>>;
 };
 
 export type EditSceneProps = {
@@ -191,13 +201,13 @@ export const constantBeatFrames = (
 };
 
 // ------------------------------------------------------------------ tempo sections
-// Section gaane ke time (song seconds) me hota hai: "yaha se BPM aur cut speed badalti hai".
+// Section gaane ke time (song seconds) me hota hai: "yaha se BPM, cut speed, aur optional template badalta hai".
 export type TempoSection = {
   id: string;
   startSec: number;
   bpm: number;
   beatsPerCut: number;
-  templateId?: string; // reserved for Slice 4.3 section-wise template intermixing
+  templateId?: string; // optional override template id (empty/undefined = main template)
 };
 export const MAX_SECTIONS = 12;
 
@@ -223,7 +233,7 @@ export const buildTimelineSections = (opts: {
   audioStartSec: number; // gaane ka wo point jahan se video shuru hota hai
   totalSeconds: number | null; // null = auto (ek item = ek cut)
   // Agar diya (gaane ke seconds me), to beats yahi hain (gaane ko follow karo): BPM ki jagah ye use hote hain.
-  // Sections me tab sirf "cut every" kaam karta hai.
+  // Sections me tab sirf "cut every" (aur optional template) kaam karta hai.
   trackedBeats?: number[];
   fps?: number;
 }): TimelineResult => {
@@ -350,6 +360,76 @@ export const buildTimelineSections = (opts: {
   return { segments, durationInFrames, beatFrames, cutSeconds };
 };
 
+// ------------------------------------------------------------------ template intermixing helpers (Slice 4.3)
+// Assigns each segment its active composition id based on TempoSection overrides (midpoint matching).
+export const assignSectionTemplates = (opts: {
+  segments: EditSegment[];
+  sections: TempoSection[];
+  audioStartSec: number;
+  mainCompId: string;
+  resolveCompId: (templateId: string) => string;
+  fps?: number;
+}): EditSegment[] => {
+  const fps = opts.fps ?? EDIT_FPS;
+  const sorted = [...opts.sections]
+    .map((s) => ({
+      startSec: s.startSec - opts.audioStartSec,
+      compId: s.templateId ? opts.resolveCompId(s.templateId) : opts.mainCompId,
+    }))
+    .sort((a, b) => a.startSec - b.startSec);
+
+  return opts.segments.map((seg) => {
+    const midSec = (seg.start + seg.duration * 0.5) / fps;
+    let compId = opts.mainCompId;
+    for (const s of sorted) {
+      if (s.startSec <= midSec + 1e-6) compId = s.compId;
+      else break;
+    }
+    return { ...seg, templateCompId: compId };
+  });
+};
+
+export type TemplateRun = {
+  compId: string;
+  start: number;
+  duration: number;
+  firstIndex: number;
+  segments: EditSegment[];
+};
+
+// Groups adjacent segments sharing the same template into contiguous runs with zero gaps.
+export const groupTemplateRuns = (
+  segments: EditSegment[],
+  defaultCompId: string,
+  totalFrames: number,
+): TemplateRun[] => {
+  const runs: TemplateRun[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const compId = seg.templateCompId || defaultCompId;
+    const prev = runs[runs.length - 1];
+    if (prev && prev.compId === compId) {
+      prev.segments.push(seg);
+    } else {
+      runs.push({
+        compId,
+        start: seg.start,
+        duration: seg.duration,
+        firstIndex: i,
+        segments: [seg],
+      });
+    }
+  }
+  for (let r = 0; r < runs.length; r++) {
+    const run = runs[r];
+    const start = r === 0 ? 0 : run.segments[0].start;
+    const nextStart = r + 1 < runs.length ? runs[r + 1].segments[0].start : totalFrames;
+    run.start = start;
+    run.duration = Math.max(1, nextStart - start);
+  }
+  return runs;
+};
+
 // ------------------------------------------------------------------ timeline builder (purana, constant tempo)
 export const buildTimeline = (opts: {
   imageCount: number;
@@ -401,6 +481,10 @@ export const EditVideo: React.FC<
   audio = "none",
   audioStartSec = 0,
   muteAudio = false,
+  activeFrom,
+  activeDuration,
+  cutIndexOffset = 0,
+  globalTotalCuts,
   bpm = 128,
   beatFrames,
   brand,
@@ -410,6 +494,7 @@ export const EditVideo: React.FC<
 }) => {
   const { fps, durationInFrames } = useVideoConfig();
   const b = { ...DEFAULT_BRAND, ...(brand || {}) };
+  const isSlice = activeFrom !== undefined && activeDuration !== undefined;
 
   const mediaList: EditMediaItem[] =
     media && media.length > 0
@@ -430,9 +515,16 @@ export const EditVideo: React.FC<
     beatFrames && beatFrames.length > 0
       ? beatFrames
       : constantBeatFrames(bpm, durationInFrames, fps);
+  const totalCuts = globalTotalCuts ?? segments.length;
 
   return (
-    <AbsoluteFill style={{ background: bg }}>
+    <AbsoluteFill style={isSlice ? undefined : { background: bg }}>
+      {isSlice && (
+        <Sequence from={activeFrom} durationInFrames={activeDuration}>
+          <AbsoluteFill style={{ background: bg }} />
+        </Sequence>
+      )}
+
       {!muteAudio && audio && audio !== "none" && (
         <Audio
           src={resolveSrc(audio)}
@@ -448,9 +540,10 @@ export const EditVideo: React.FC<
           const idx = seg.mediaIndex ?? seg.imageIndex;
           const item = mediaList[idx] ?? mediaList[0];
           const legacySrc = item.kind === "clip" ? (item.thumb ?? item.src) : item.src;
+          const globalIdx = cutIndexOffset + i;
           return (
             <Sequence
-              key={i}
+              key={globalIdx}
               from={seg.start}
               durationInFrames={seg.duration + (i < segments.length - 1 ? overlap : 0)}
             >
@@ -458,8 +551,8 @@ export const EditVideo: React.FC<
                 src={legacySrc}
                 media={item}
                 seg={seg}
-                index={i}
-                total={segments.length}
+                index={globalIdx}
+                total={totalCuts}
                 totalFrames={durationInFrames}
                 bpm={bpm}
                 beatFrames={beats}
@@ -468,7 +561,7 @@ export const EditVideo: React.FC<
             </Sequence>
           );
         })
-      ) : (
+      ) : !isSlice ? (
         <AbsoluteFill
           style={{
             justifyContent: "center",
@@ -482,7 +575,87 @@ export const EditVideo: React.FC<
         >
           Add images or clips to see your edit
         </AbsoluteFill>
+      ) : null}
+    </AbsoluteFill>
+  );
+};
+
+// ------------------------------------------------------------------ multi-template wrapper (Slice 4.3)
+// Renders contiguous tempo-section runs through any combination of built-in & custom edit templates
+// while keeping one shared audio track, true global beatFrames, and continuous cut numbering.
+export const MultiTemplateVideo: React.FC<MultiTemplateEditProps> = ({
+  images = [],
+  media,
+  segments = [],
+  audio = "none",
+  audioStartSec = 0,
+  bpm = 128,
+  beatFrames,
+  brand,
+  durationInFrames: propDuration,
+  defaultTemplate = "Edit-PhonkGlitch",
+  templateMap = {},
+}) => {
+  const { fps, durationInFrames } = useVideoConfig();
+  const totalFrames = durationInFrames || propDuration || 300;
+  const fallbackComp =
+    templateMap[defaultTemplate] || Object.values(templateMap)[0];
+
+  const runs = groupTemplateRuns(segments, defaultTemplate, totalFrames);
+
+  if (!fallbackComp || runs.length === 0) {
+    return (
+      <AbsoluteFill
+        style={{
+          backgroundColor: "#000",
+          justifyContent: "center",
+          alignItems: "center",
+          color: "#8b8b99",
+          fontFamily: "Arial, sans-serif",
+          fontSize: 44,
+          textAlign: "center",
+          padding: 80,
+        }}
+      >
+        Add images or clips to see your edit
+      </AbsoluteFill>
+    );
+  }
+
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000" }}>
+      {audio && audio !== "none" && (
+        <Audio
+          src={resolveSrc(audio)}
+          startFrom={Math.round(Math.max(0, audioStartSec) * fps)}
+          volume={(f) =>
+            interpolate(f, [totalFrames - 15, totalFrames], [1, 0], CLAMP)
+          }
+        />
       )}
+
+      {runs.map((run, rIdx) => {
+        const Comp = templateMap[run.compId] || fallbackComp;
+        return (
+          <Comp
+            key={`${run.compId}-${rIdx}`}
+            images={images}
+            media={media}
+            segments={run.segments}
+            audio="none"
+            audioStartSec={audioStartSec}
+            muteAudio={true}
+            activeFrom={run.start}
+            activeDuration={run.duration}
+            cutIndexOffset={run.firstIndex}
+            globalTotalCuts={segments.length}
+            bpm={bpm}
+            beatFrames={beatFrames}
+            brand={brand}
+            durationInFrames={totalFrames}
+          />
+        );
+      })}
     </AbsoluteFill>
   );
 };

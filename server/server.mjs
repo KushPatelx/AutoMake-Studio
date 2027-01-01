@@ -54,6 +54,7 @@ app.use("/renders", express.static(RENDER_DIR));
 
 // ---------------------------------------------------------------- helpers
 const NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,40}$/;
+const EDIT_COMP_RE = /^Edit(Custom)?-[A-Za-z0-9_]+$/;
 const cleanName = (raw) => String(raw ?? "").replace(/\s+/g, "");
 
 function inspectEditTemplateCode(code) {
@@ -474,7 +475,7 @@ app.post(
   },
 );
 
-// ---------------------------------------------------------------- EDIT MODE upload + render (images + clips)
+// ---------------------------------------------------------------- EDIT MODE upload + render (images + clips + multi-template)
 const MAX_EDIT_IMAGES = 50;
 const MAX_EDIT_CLIPS = 30;
 const MAX_EDIT_MEDIA = MAX_EDIT_IMAGES + MAX_EDIT_CLIPS;
@@ -513,7 +514,7 @@ app.post(
       const files = req.files || {};
       const imageFiles = files.images || [];
 
-      if (!/^Edit(Custom)?-[A-Za-z0-9_]+$/.test(String(body.compositionId))) {
+      if (!EDIT_COMP_RE.test(String(body.compositionId))) {
         throw new Error("Invalid edit template");
       }
 
@@ -599,6 +600,9 @@ app.post(
           if (s.clipInSec !== undefined && Number.isFinite(Number(s.clipInSec))) {
             seg.clipInSec = Math.max(0, Math.round(Number(s.clipInSec) * 100) / 100);
           }
+          if (s.templateCompId && EDIT_COMP_RE.test(String(s.templateCompId))) {
+            seg.templateCompId = String(s.templateCompId);
+          }
           return seg;
         });
       if (segments.length === 0) throw new Error("Timeline khali hai");
@@ -623,6 +627,10 @@ app.post(
         },
         durationInFrames: Math.min(1800, Math.max(30, Math.floor(Number(body.durationInFrames) || 300))),
       };
+
+      if (body.defaultTemplate && EDIT_COMP_RE.test(String(body.defaultTemplate))) {
+        inputProps.defaultTemplate = String(body.defaultTemplate);
+      }
 
       const hasClips = clipCount > 0;
       const jobId = Date.now().toString();

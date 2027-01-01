@@ -10,6 +10,7 @@ import { ScienceFacts } from "./ScienceFacts";
 import { customTemplates } from "./CustomTemplates/registry";
 import { editTemplates } from "./editTemplates";
 import { customTemplates as customEditTemplates } from "./CustomEditTemplates/registry";
+import { EditProps, MultiTemplateEditProps, MultiTemplateVideo } from "./editShared";
 
 const VIDEO = {
   durationInFrames: 720,
@@ -28,12 +29,32 @@ const BUILT_IN: { id: string; component: React.ComponentType<any> }[] = [
   { id: "MrCurious-Science", component: ScienceFacts },
 ];
 
+// Full registry map for Edit-Multi (used during Remotion server renders)
+const ALL_EDIT_TEMPLATE_MAP: Record<string, React.ComponentType<EditProps>> = {};
+for (const t of editTemplates) {
+  ALL_EDIT_TEMPLATE_MAP[`Edit-${t.id}`] = t.component as React.ComponentType<EditProps>;
+}
+for (const t of customEditTemplates) {
+  ALL_EDIT_TEMPLATE_MAP[`EditCustom-${t.name}`] = t.component as React.ComponentType<EditProps>;
+}
+
+const MultiTemplateRender: React.FC<MultiTemplateEditProps> = (props) => (
+  <MultiTemplateVideo {...props} templateMap={ALL_EDIT_TEMPLATE_MAP} />
+);
+
 // Custom Facts mode ki length dynamic hoti hai (scenes ka jod), isliye alag "Flex-" compositions.
 // Shorts Fact mode (MrCurious-...) bilkul pehle jaisa fixed 720 frames pe rehta hai.
 const flexMetadata = ({ props }: any) => ({
   durationInFrames: Math.max(
     90,
     Math.min(2700, Math.round(Number(props?.durationInFrames) || 720)),
+  ),
+});
+
+const editMetadata = ({ props }: any) => ({
+  durationInFrames: Math.max(
+    30,
+    Math.min(1800, Math.round(Number(props?.durationInFrames) || 300)),
   ),
 });
 
@@ -86,6 +107,19 @@ export const RemotionRoot: React.FC = () => {
         />
       ))}
 
+      {/* Multi-template edit composition (Slice 4.3 tempo section-wise template intermixing) */}
+      <Composition
+        key="Edit-Multi"
+        id="Edit-Multi"
+        component={MultiTemplateRender as any}
+        width={1080}
+        height={1920}
+        fps={30}
+        durationInFrames={300}
+        defaultProps={{ images: [], segments: [], audio: "none", bpm: 128 } as any}
+        calculateMetadata={editMetadata}
+      />
+
       {/* Edit mode templates: length dynamic hai (calculateMetadata inputProps.durationInFrames se leta hai) */}
       {editTemplates.map((t) => (
         <Composition
@@ -97,12 +131,7 @@ export const RemotionRoot: React.FC = () => {
           fps={30}
           durationInFrames={300}
           defaultProps={{ images: [], segments: [], audio: "none", bpm: 128 } as any}
-          calculateMetadata={({ props }: any) => ({
-            durationInFrames: Math.max(
-              30,
-              Math.min(1800, Math.round(Number(props?.durationInFrames) || 300)),
-            ),
-          })}
+          calculateMetadata={editMetadata}
         />
       ))}
 
@@ -117,12 +146,7 @@ export const RemotionRoot: React.FC = () => {
           fps={30}
           durationInFrames={300}
           defaultProps={{ images: [], segments: [], audio: "none", bpm: 128 } as any}
-          calculateMetadata={({ props }: any) => ({
-            durationInFrames: Math.max(
-              30,
-              Math.min(1800, Math.round(Number(props?.durationInFrames) || 300)),
-            ),
-          })}
+          calculateMetadata={editMetadata}
         />
       ))}
     </>

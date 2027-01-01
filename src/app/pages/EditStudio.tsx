@@ -6,6 +6,7 @@ import {
   Download,
   Film,
   Image as ImageIcon,
+  Layers,
   Loader2,
   Lock,
   Music,
@@ -25,8 +26,11 @@ import {
   MAX_EDIT_IMAGES,
   MAX_SECTIONS,
   EditMediaItem,
+  EditProps,
   EditSegment,
+  MultiTemplateVideo,
   TempoSection,
+  assignSectionTemplates,
   buildTimelineSections,
 } from "../../editShared";
 import { analyzeAudioFile, snapToBeat, nearestBeat, tempoRange, AudioAnalysis } from "../audioAnalysis";
@@ -90,11 +94,14 @@ type Snap = {
   key: number;
   templateId: string;
   compId: string;
+  defaultTemplate: string;
+  isMultiTemplate: boolean;
+  usedTemplateCount: number;
   component: React.ComponentType<any>;
   files: File[];
   renderMedia: RenderMediaPayload[];
   hasClips: boolean;
-  clipsReadyTemplate: boolean;
+  imagesOnlyTemplateNames: string[];
   media: EditMediaItem[];
   audioFile: File | null;
   bpm: number;
@@ -146,9 +153,13 @@ const customLoaders = import.meta.glob("../../CustomEditTemplates/*.tsx") as Rec
   () => Promise<any>
 >;
 
-const ALL_TEMPLATES: TemplateEntry[] = [
-  ...editTemplates.map((t) => ({ ...t, compId: `Edit-${t.id}` })),
-  ...Object.keys(customLoaders).map((path) => {
+const BUILTIN_TEMPLATES: TemplateEntry[] = editTemplates.map((t) => ({
+  ...t,
+  compId: `Edit-${t.id}`,
+}));
+
+const CUSTOM_TEMPLATES: TemplateEntry[] = Object.keys(customLoaders)
+  .map((path) => {
     const name = path.split("/").pop()?.replace(".tsx", "") || "Custom";
     return {
       id: `custom:${name}`,
@@ -159,8 +170,12 @@ const ALL_TEMPLATES: TemplateEntry[] = [
       load: customLoaders[path],
       custom: true,
     } as TemplateEntry;
-  }),
-];
+  })
+  .sort((a, b) => a.name.localeCompare(b.name));
+
+const ALL_TEMPLATES: TemplateEntry[] = [...BUILTIN_TEMPLATES, ...CUSTOM_TEMPLATES];
+const TEMPLATE_BY_ID = new Map<string, TemplateEntry>(ALL_TEMPLATES.map((t) => [t.id, t]));
+const TEMPLATE_BY_COMP = new Map<string, TemplateEntry>(ALL_TEMPLATES.map((t) => [t.compId, t]));
 
 // Badi images (4K) render slow karti hain, isliye upload se pehle 1080x1920 tak chhota kar dete hain
 async function shrinkImage(file: File): Promise<File> {
@@ -402,8 +417,8 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
   const analysisToken = useRef(0);
 
   const [loadedComps, setLoadedComps] = useState<Record<string, React.ComponentType<any>>>({});
+  const [templateErrors, setTemplateErrors] = useState<Record<string, string>>({});
   const [customMeta, setCustomMeta] = useState<Record<string, CustomTemplateMeta>>({});
-  const [templateError, setTemplateError] = useState<string | null>(null);
   const [showCustom, setShowCustom] = useState(false);
   const [customName, setCustomName] = useState("");
   const [customCode, setCustomCode] = useState("");
@@ -443,10 +458,22 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     return m;
   }, [clipItems]);
 
-  const template = ALL_TEMPLATES.find((t) => t.id === templateId) || ALL_TEMPLATES[0];
-  const templateComp: React.ComponentType<any> | undefined = template.component || loadedComps[template.id];
+  const template = TEMPLATE_BY_ID.get(templateId) || ALL_TEMPLATES[0];
   const isClipsReadyTemplate = (t: TemplateEntry) =>
     !t.custom || Boolean(customMeta[t.name]?.clipsReady);
+
+  // All template IDs referenced by main selector + any tempo section override
+  const referencedTemplateIds = useMemo(() => {
+    const set = new Set<string>([template.id]);
+    for (const s of sections) {
+      if (s.templateId && TEMPLATE_BY_ID.has(s.templateId)) {
+        set.add(s.templateId);
+      }
+    }
+    return Array.from(set);
+  }, [template.id, sections]);
+
+  const templateError = templateErrors[template.id] || null;
 
   // Fetch custom template clips-ready metadata from server
   useEffect(() => {
@@ -487,25 +514,37 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     };
   }, [locked, snap?.key, snap?.hasClips]);
 
-  // custom template ko lazy load karo
+  // Lazy load all referenced custom templates (main + tempo section overrides)
+  const refKey = referencedTemplateIds.join("|");
   useEffect(() => {
-    setTemplateError(null);
-    const t = template;
-    if (!t.load || loadedComps[t.id]) return;
     let alive = true;
-    t.load()
-      .then((mod: any) => {
-        const name = t.id.replace("custom:", "");
-        const comp = mod[name] || mod.default || Object.values(mod).find((v) => typeof v === "function");
-        if (!comp) throw new Error(`"${name}.tsx" me "export const ${name}" nahi mila.`);
-        if (alive) setLoadedComps((p) => ({ ...p, [t.id]: comp as any }));
-      })
-      .catch((e: any) => alive && setTemplateError(String(e?.message || e)));
+    for (const id of referencedTemplateIds) {
+      const t = TEMPLATE_BY_ID.get(id);
+      if (!t || !t.load || loadedComps[t.id]) continue;
+      t.load()
+        .then((mod: any) => {
+          const name = t.id.replace("custom:", "");
+          const comp = mod[name] || mod.default || Object.values(mod).find((v) => typeof v === "function");
+          if (!comp) throw new Error(`"${name}.tsx" me "export const ${name}" nahi mila.`);
+          if (alive) {
+            setLoadedComps((p) => (p[t.id] ? p : { ...p, [t.id]: comp as any }));
+            setTemplateErrors((p) => {
+              if (!p[t.id]) return p;
+              const next = { ...p };
+              delete next[t.id];
+              return next;
+            });
+          }
+        })
+        .catch((e: any) => {
+          if (alive) setTemplateErrors((p) => ({ ...p, [t.id]: String(e?.message || e) }));
+        });
+    }
     return () => {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [template.id]);
+  }, [refKey]);
 
   // ---------------- timeline
   const followBeats: number[] | undefined =
@@ -531,13 +570,37 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     [items, baseTimeline.segments],
   );
 
+  const segmentsWithTemplates = useMemo(
+    () =>
+      assignSectionTemplates({
+        segments: resolvedSequence.segments,
+        sections,
+        audioStartSec: audioStart,
+        mainCompId: template.compId,
+        resolveCompId: (tid) => TEMPLATE_BY_ID.get(tid)?.compId || template.compId,
+        fps: EDIT_FPS,
+      }),
+    [resolvedSequence.segments, sections, audioStart, template.compId],
+  );
+
   const timeline = useMemo(
     () => ({
       ...baseTimeline,
-      segments: resolvedSequence.segments,
+      segments: segmentsWithTemplates,
     }),
-    [baseTimeline, resolvedSequence.segments],
+    [baseTimeline, segmentsWithTemplates],
   );
+
+  const usedCompIds = useMemo(() => {
+    const s = new Set<string>();
+    for (const seg of timeline.segments) {
+      s.add(seg.templateCompId || template.compId);
+    }
+    if (s.size === 0) s.add(template.compId);
+    return Array.from(s);
+  }, [timeline.segments, template.compId]);
+
+  const isMultiTemplate = usedCompIds.length > 1;
 
   const windowSec = timeline.durationInFrames / EDIT_FPS;
   const maxStart = Math.max(0, audioDur - Math.min(windowSec, audioDur));
@@ -665,6 +728,39 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     [sortedSections],
   );
 
+  // Build map of loaded components for all currently used templates
+  const activeTemplateMap = useMemo(() => {
+    const map: Record<string, React.ComponentType<EditProps>> = {};
+    for (const cid of usedCompIds) {
+      const entry = TEMPLATE_BY_COMP.get(cid);
+      if (!entry) continue;
+      const comp = entry.component || loadedComps[entry.id];
+      if (comp) map[cid] = comp as React.ComponentType<EditProps>;
+    }
+    return map;
+  }, [usedCompIds, loadedComps]);
+
+  const missingTemplateErrors = useMemo(() => {
+    const errs: string[] = [];
+    for (const cid of usedCompIds) {
+      const entry = TEMPLATE_BY_COMP.get(cid);
+      if (entry && templateErrors[entry.id]) {
+        errs.push(`Template "${entry.name}" has an error`);
+      }
+    }
+    return errs;
+  }, [usedCompIds, templateErrors]);
+
+  const templatesStillLoading = useMemo(() => {
+    for (const cid of usedCompIds) {
+      const entry = TEMPLATE_BY_COMP.get(cid);
+      if (entry && !entry.component && !loadedComps[entry.id] && !templateErrors[entry.id]) {
+        return true;
+      }
+    }
+    return false;
+  }, [usedCompIds, loadedComps, templateErrors]);
+
   const previewProps = useMemo(
     () => ({
       images: resolvedSequence.legacyImages,
@@ -676,16 +772,30 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
       beatFrames: timeline.beatFrames,
       brand: { name: brandName || "AUTOMAKE", color: brandColor },
       durationInFrames: timeline.durationInFrames,
+      ...(isMultiTemplate
+        ? { defaultTemplate: template.compId, templateMap: activeTemplateMap }
+        : {}),
     }),
-    [resolvedSequence, timeline, audioUrl, audioStart, bpm, brandName, brandColor],
+    [
+      resolvedSequence,
+      timeline,
+      audioUrl,
+      audioStart,
+      bpm,
+      brandName,
+      brandColor,
+      isMultiTemplate,
+      template.compId,
+      activeTemplateMap,
+    ],
   );
 
   // lock se pehle ye sab theek hona chahiye
   const problems = useMemo(() => {
     const p: string[] = [];
     if (processing) p.push("Images are still being optimized");
-    if (templateError) p.push("This template has an error");
-    else if (!templateComp) p.push("Template is loading");
+    if (missingTemplateErrors.length > 0) p.push(missingTemplateErrors[0]);
+    else if (templatesStillLoading) p.push("Template is loading");
     if (items.length === 0) p.push("Add at least 1 image or clip");
     if (imageItems.length > MAX_EDIT_IMAGES) p.push(`Max ${MAX_EDIT_IMAGES} images`);
     if (clipItems.length > MAX_EDIT_CLIPS) p.push(`Max ${MAX_EDIT_CLIPS} clips`);
@@ -696,8 +806,8 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     return p;
   }, [
     processing,
-    templateError,
-    templateComp,
+    missingTemplateErrors,
+    templatesStillLoading,
     items.length,
     imageItems.length,
     clipItems.length,
@@ -710,7 +820,9 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
   ]);
 
   const handleLock = () => {
-    if (problems.length > 0 || rendering || !templateComp) return;
+    if (problems.length > 0 || rendering) return;
+    const mainComp = activeTemplateMap[template.compId];
+    if (!mainComp) return;
     const brand = { name: brandName.trim() || "AUTOMAKE", color: brandColor };
     const files: File[] = [];
     const renderMedia: RenderMediaPayload[] = items.map((it) => {
@@ -729,15 +841,26 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
       };
     });
 
+    const imagesOnlyTemplateNames = usedCompIds
+      .map((cid) => TEMPLATE_BY_COMP.get(cid))
+      .filter((t): t is TemplateEntry => Boolean(t) && !isClipsReadyTemplate(t))
+      .map((t) => t.name);
+
+    const singleCompId = usedCompIds[0] || template.compId;
+    const singleComp = activeTemplateMap[singleCompId] || mainComp;
+
     setSnap({
       key: Date.now(),
       templateId: template.id,
-      compId: template.compId,
-      component: templateComp,
+      compId: isMultiTemplate ? "Edit-Multi" : singleCompId,
+      defaultTemplate: template.compId,
+      isMultiTemplate,
+      usedTemplateCount: usedCompIds.length,
+      component: isMultiTemplate ? MultiTemplateVideo : singleComp,
       files,
       renderMedia,
       hasClips: clipItems.length > 0,
-      clipsReadyTemplate: isClipsReadyTemplate(template),
+      imagesOnlyTemplateNames,
       media: resolvedSequence.media,
       audioFile,
       bpm,
@@ -746,7 +869,13 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
       segments: timeline.segments,
       beatFrames: timeline.beatFrames,
       durationInFrames: timeline.durationInFrames,
-      previewProps: { ...previewProps, brand },
+      previewProps: {
+        ...previewProps,
+        brand,
+        ...(isMultiTemplate
+          ? { defaultTemplate: template.compId, templateMap: { ...activeTemplateMap } }
+          : {}),
+      },
     });
     setVideoUrl(null);
     setLocked(true);
@@ -1010,7 +1139,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
     }
   };
 
-  // ---------------- render (images + clips)
+  // ---------------- render (images + clips + multi-template)
   const handleRender = async () => {
     if (!locked || !snap || rendering) return;
     setRendering(true);
@@ -1027,6 +1156,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
       "data",
       JSON.stringify({
         compositionId: snap.compId,
+        defaultTemplate: snap.defaultTemplate,
         media: snap.renderMedia,
         bpm: snap.bpm,
         beatFrames: snap.beatFrames,
@@ -1083,6 +1213,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
           if (d.renderSec) parts.push(`rendering ${fmtDuration(d.renderSec)}`);
           if (d.bundleSec && !d.bundleCached) parts.push(`setup ${fmtDuration(d.bundleSec)}`);
           if (d.hasClips && d.concurrency) parts.push(`clips mode, ${d.concurrency} threads`);
+          if (snap.isMultiTemplate) parts.push(`${snap.usedTemplateCount} templates mixed`);
           setRenderInfo(
             `Total time: ${fmtDuration(total)}` +
               (parts.length ? ` (${parts.join(", ")})` : "") +
@@ -1251,8 +1382,9 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
           title="Look and template"
           tip={
             <>
-              The template decides how every cut looks: zooms, flashes, glitches. Templates marked "Clips Ready" play
-              full video motion for clips; older "Images Only" templates still work safely using clip thumbnails.
+              Choose your main template here. You can also mix different templates per Tempo Section in Section 3
+              (for example a calm intro template that switches into a high-energy drop template). Templates marked
+              "Clips Ready" play full video motion; "Images Only" templates still work safely using clip thumbnails.
             </>
           }
         >
@@ -1381,7 +1513,7 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
           tip={
             <>
               Upload a song and the app finds its beat (BPM) by itself. Cuts, flashes and zooms then land on the beat.
-              Pick which part of the song to use, and how fast the cuts should be.
+              Pick which part of the song to use, and add Tempo Sections to switch speed or switch edit templates mid-video.
             </>
           }
         >
@@ -1642,15 +1774,14 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
             </div>
           </div>
 
-          {/* ---------------- tempo sections ---------------- */}
+          {/* ---------------- tempo sections (+ section-wise template intermixing) ---------------- */}
           <div className="mt-2 mb-5 rounded-xl border border-white/10 bg-black/25 p-3">
             <div className="flex items-center justify-between">
               <div className="text-[11px] text-gray-300 font-bold uppercase tracking-wider">
-                Tempo sections
-                <InfoTip title="Tempo sections">
-                  Songs often change speed, for example a slow intro and a fast drop. The BPM and Cut every boxes above
-                  apply from the start. Add a section where the tempo or the cut speed should change. A cut always
-                  lands exactly where a section begins. Use Pick, then click the waveform, or type the start time.
+                Tempo &amp; template sections
+                <InfoTip title="Tempo & template sections">
+                  Songs often change speed or energy, for example a slow intro and a fast drop. Add a section where
+                  the tempo, cut speed, or edit template should switch. A cut always lands right where a section begins.
                 </InfoTip>
               </div>
               <button
@@ -1743,12 +1874,14 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
 
             {sortedSections.length === 0 ? (
               <div className="text-[11px] text-gray-500 mt-2">
-                No sections yet: the BPM above is used for the whole video.
+                No sections yet: the main template and BPM above are used for the whole video.
               </div>
             ) : (
               <div className="mt-3 space-y-2">
                 {sortedSections.map((sec, i) => {
                   const videoAt = sec.startSec - audioStart;
+                  const overrideEntry = sec.templateId ? TEMPLATE_BY_ID.get(sec.templateId) : undefined;
+                  const secTplErr = overrideEntry ? templateErrors[overrideEntry.id] : null;
                   return (
                     <div
                       key={sec.id}
@@ -1756,16 +1889,23 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
                         pickId === sec.id ? "border-amber-400 bg-amber-400/10" : "border-white/10 bg-black/30"
                       }`}
                     >
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="text-xs font-bold text-amber-300">Section {i + 1}</span>
-                        <span className="text-[10px] text-gray-500">
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-xs font-bold text-amber-300 shrink-0">Section {i + 1}</span>
+                          {overrideEntry && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#8b5cf6]/25 border border-[#8b5cf6]/50 text-[#c4b5fd] truncate">
+                              {overrideEntry.name}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[10px] text-gray-500 shrink-0">
                           {videoAt < 0
                             ? "started before your video"
                             : videoAt > windowSec
                               ? "after your video ends"
                               : `at ${videoAt.toFixed(2)}s in the video`}
                         </span>
-                        <button onClick={() => removeSection(sec.id)} className="text-gray-500 hover:text-red-400" title="Delete section">
+                        <button onClick={() => removeSection(sec.id)} className="text-gray-500 hover:text-red-400 shrink-0" title="Delete section">
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
@@ -1806,6 +1946,40 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
                           </select>
                         </div>
                       </div>
+
+                      {/* Section-wise template intermixing selector */}
+                      <div className="mt-2">
+                        <div className="text-[10px] text-gray-500 mb-0.5">Template for this section</div>
+                        <select
+                          value={overrideEntry ? overrideEntry.id : ""}
+                          onChange={(e) =>
+                            updateSection(sec.id, { templateId: e.target.value || undefined })
+                          }
+                          className="w-full bg-black/50 border border-white/15 rounded-md p-2 text-xs font-bold focus:outline-none focus:border-[#8b5cf6]"
+                        >
+                          <option value="">Same as main template ({template.name})</option>
+                          <optgroup label="Built-in (Clips Ready)">
+                            {BUILTIN_TEMPLATES.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.name} [Clips Ready]
+                              </option>
+                            ))}
+                          </optgroup>
+                          {CUSTOM_TEMPLATES.length > 0 && (
+                            <optgroup label="Custom templates">
+                              {CUSTOM_TEMPLATES.map((t) => (
+                                <option key={t.id} value={t.id}>
+                                  {t.name} {isClipsReadyTemplate(t) ? "[Clips Ready]" : "[Images Only]"}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                        </select>
+                        {secTplErr && (
+                          <div className="text-[10px] text-red-300 mt-1 break-words">{secTplErr}</div>
+                        )}
+                      </div>
+
                       <div className="flex items-center gap-2 mt-2">
                         {analysis && (
                           <button
@@ -1943,6 +2117,11 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
               <Film className="w-3.5 h-3.5" /> {clipItems.length} clips
             </span>
           )}
+          {isMultiTemplate && (
+            <span className="inline-flex items-center gap-1 text-[#c4b5fd]">
+              <Layers className="w-3.5 h-3.5" /> {usedCompIds.length} templates mixed
+            </span>
+          )}
           <span>{timeline.segments.length} cuts</span>
           <span>{secs}s total</span>
           <span>
@@ -1951,12 +2130,13 @@ export default function EditStudio({ active = true }: { active?: boolean }) {
         </div>
 
         <div className="w-full max-w-[420px] mt-6 space-y-3">
-          {locked && snap && snap.hasClips && !snap.clipsReadyTemplate && (
+          {locked && snap && snap.hasClips && snap.imagesOnlyTemplateNames.length > 0 && (
             <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200 flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
-                This template is marked <b>Images Only</b>, so clips render as static thumbnails. Switch to a{" "}
-                <b>Clips Ready</b> template for full video motion.
+                <b>{snap.imagesOnlyTemplateNames.join(", ")}</b>{" "}
+                {snap.imagesOnlyTemplateNames.length > 1 ? "are" : "is"} marked <b>Images Only</b>, so clips in those
+                cuts render as static thumbnails. Switch to <b>Clips Ready</b> templates for full video motion.
               </span>
             </div>
           )}
